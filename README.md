@@ -1,6 +1,6 @@
-# ![Melstride — Local-first speech inference](docs/assets/melstride.svg)
+# ![Melstride — Local-first audio inference](docs/assets/melstride.svg)
 
-**Melstride** turns speech into text on your own hardware. Embed it in Rust,
+**Melstride** is a local-first audio inference engine. Today it transcribes speech on your own hardware. Embed it in Rust,
 transcribe a WAV file from the command line, or share a loaded model across
 applications through an OpenAI-compatible transcription endpoint.
 
