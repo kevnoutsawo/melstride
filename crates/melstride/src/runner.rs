@@ -1,29 +1,35 @@
-//! Thin transcription adapter (`RunnerTranscriber`) built on top of the
-//! shared [`RunnerProcess`] supervisor (docs/RUNNER.md D3/D4/D6).
+//! Thin capability adapters (`RunnerTranscriber`, `RunnerChat`) built on top of
+//! the shared [`RunnerProcess`] supervisor (docs/RUNNER.md D3/D4/D6, Slice 3).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use melstride_core::capability::{
-    BoxFuture, Capability, CostHint, Provider, ProviderDescriptor, Transcribe, TranscribeSession,
-    TranscriptEvent,
+    BoxFuture, Capability, Chat, ChatMessage, ChatOptions, CostHint, Provider, ProviderDescriptor,
+    ResultStream, Transcribe, TranscribeSession, TranscriptEvent,
 };
 use melstride_core::runner::{
-    FrameError, MAX_FRAME_LEN, ReadyOk, RunnerError, RunnerErrorKind, RunnerInfo, RunnerRequest,
-    TranscribeOk,
+    ChatDelta, ChatDone, FrameError, MAX_FRAME_LEN, ReadyOk, RunnerError, RunnerErrorKind,
+    RunnerInfo, RunnerRequest, TranscribeOk,
 };
 use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};
 use melstride_models::ModelInfo;
 use tokio::sync::mpsc;
 
 pub use crate::runner_process::{
-    DEFAULT_DEADLINE_BASE, DEFAULT_READY_TIMEOUT, ProcessReply, RequestBinary, RunnerProcess,
-    RunnerProcessConfig, read_frame_async, runner_binary_path, write_json_async,
+    DEFAULT_DEADLINE_BASE, DEFAULT_READY_TIMEOUT, ProcessReply, ProcessStreamEvent, RequestBinary,
+    RunnerProcess, RunnerProcessConfig, read_frame_async, runner_binary_path, write_json_async,
 };
 
 /// Executable basename for the `transcribe.cpp` runner subprocess.
 pub const TRANSCRIBE_RUNNER_BIN: &str = "melstride-runner-transcribe";
+
+/// Executable basename for the `llama.cpp` GGUF chat runner subprocess.
+pub const LLAMA_RUNNER_BIN: &str = "melstride-runner-llama";
+
+/// Default per-token / prefill progress deadline for local GGUF chat on CPU.
+const CHAT_DEFAULT_STEP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Options controlling how `melstride` locates, spawns, and supervises a
 /// transcription runner subprocess.
@@ -34,6 +40,8 @@ pub struct RunnerSpawnOptions {
     pub runner_dir: Option<PathBuf>,
     /// CPU thread count passed via `--threads`.
     pub threads: u32,
+    /// Calibrated override for Whisper Tiny only, absent when threads are explicit.
+    pub tiny_threads: Option<u32>,
     /// Compute backend passed via `--backend` (`auto | cpu | vulkan`).
     pub backend: String,
     /// Base request deadline before adding 1x audio duration (default 10 s).
@@ -49,6 +57,7 @@ impl Default for RunnerSpawnOptions {
         Self {
             runner_dir: None,
             threads: 0,
+            tiny_threads: None,
             backend: "auto".to_string(),
             deadline_base: DEFAULT_DEADLINE_BASE,
             ready_timeout: DEFAULT_READY_TIMEOUT,
@@ -62,6 +71,15 @@ fn map_runner_error(error: RunnerError) -> MelstrideError {
         RunnerErrorKind::InvalidInput => MelstrideError::InvalidInput(error.message),
         RunnerErrorKind::Inference | RunnerErrorKind::Cancelled => {
             MelstrideError::Asr(error.message)
+        }
+    }
+}
+
+fn map_chat_runner_error(error: RunnerError) -> MelstrideError {
+    match error.kind {
+        RunnerErrorKind::InvalidInput => MelstrideError::InvalidInput(error.message),
+        RunnerErrorKind::Inference | RunnerErrorKind::Cancelled => {
+            MelstrideError::Polish(error.message)
         }
     }
 }
@@ -170,7 +188,14 @@ impl RunnerTranscriber {
             OsString::from("--model"),
             model_path.as_os_str().to_os_string(),
             OsString::from("--threads"),
-            OsString::from(opts.threads.to_string()),
+            OsString::from(
+                if info.reference == "whisper:tiny" {
+                    opts.tiny_threads.unwrap_or(opts.threads)
+                } else {
+                    opts.threads
+                }
+                .to_string(),
+            ),
             OsString::from("--backend"),
             OsString::from(&opts.backend),
         ];
@@ -274,6 +299,175 @@ impl Transcribe for RunnerTranscriber {
     }
 }
 
+/// Chat provider backed by a dedicated `melstride-runner-llama` child process.
+pub struct RunnerChat {
+    descriptor: ProviderDescriptor,
+    process: RunnerProcess,
+}
+
+impl RunnerChat {
+    /// Spawn `melstride-runner-llama` for `info` at `model_path` and wait for its
+    /// `ready` handshake (with `opts.ready_timeout`, default 60 s).
+    pub async fn spawn(
+        info: &ModelInfo,
+        model_path: &Path,
+        opts: &RunnerSpawnOptions,
+    ) -> Result<Self, MelstrideError> {
+        let mut args = vec![
+            OsString::from("--model"),
+            model_path.as_os_str().to_os_string(),
+            OsString::from("--threads"),
+            OsString::from(opts.threads.to_string()),
+            OsString::from("--backend"),
+            OsString::from(&opts.backend),
+        ];
+        args.extend(opts.extra_args.iter().map(OsString::from));
+
+        let process = RunnerProcess::spawn(RunnerProcessConfig {
+            bin_name: LLAMA_RUNNER_BIN,
+            runner_dir: opts.runner_dir.as_deref(),
+            label: &info.reference,
+            args,
+            extra_env_prefixes: &["LLAMA_", "GGML_"],
+            ready_timeout: opts.ready_timeout,
+            deadline_base: opts.deadline_base,
+        })
+        .await?;
+
+        let descriptor = ProviderDescriptor {
+            id: info.reference.clone(),
+            capabilities: vec![Capability::Chat],
+            streaming: true,
+            local: true,
+            cost_hint: CostHint::Free,
+        };
+
+        Ok(Self {
+            descriptor,
+            process,
+        })
+    }
+
+    /// `false` once the runner subprocess has exited or been killed.
+    pub fn is_healthy(&self) -> bool {
+        self.process.is_healthy()
+    }
+
+    /// Metadata reported by the runner in its startup handshake.
+    pub fn info(&self) -> &RunnerInfo {
+        self.process.info()
+    }
+
+    /// Full `ready` handshake payload from this runner.
+    pub fn ready_info(&self) -> &ReadyOk {
+        self.process.ready_info()
+    }
+
+    fn step_deadline(&self) -> Duration {
+        let base = self.process.deadline_base();
+        if base == DEFAULT_DEADLINE_BASE {
+            CHAT_DEFAULT_STEP_DEADLINE
+        } else {
+            base
+        }
+    }
+}
+
+impl Provider for RunnerChat {
+    fn descriptor(&self) -> &ProviderDescriptor {
+        &self.descriptor
+    }
+
+    fn healthy(&self) -> bool {
+        self.is_healthy()
+    }
+
+    fn runner_info(&self) -> Option<RunnerInfo> {
+        Some(self.info().clone())
+    }
+}
+
+impl Chat for RunnerChat {
+    fn chat(&self, messages: Vec<ChatMessage>) -> ResultStream<String> {
+        self.chat_with(messages, ChatOptions::default())
+    }
+
+    fn chat_with(&self, messages: Vec<ChatMessage>, options: ChatOptions) -> ResultStream<String> {
+        if messages.is_empty() {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(Err(MelstrideError::InvalidInput(
+                "messages must not be empty".into(),
+            )));
+            return rx;
+        }
+
+        let process = self.process.clone();
+        let mut events = process.request_stream(
+            move |id| {
+                serde_json::to_vec(&RunnerRequest::Chat {
+                    id,
+                    messages,
+                    max_tokens: options.max_tokens,
+                    temperature: options.temperature,
+                })
+                .map_err(FrameError::from)
+            },
+            None,
+            self.step_deadline(),
+        );
+
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    ev = events.recv() => ev,
+                };
+                let Some(ev) = ev else {
+                    return;
+                };
+                match ev {
+                    Ok(ProcessStreamEvent::Delta(payload)) => {
+                        match serde_json::from_slice::<ChatDelta>(&payload) {
+                            Ok(d) => {
+                                if !d.delta.is_empty() && tx.send(Ok(d.delta)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let msg =
+                                    format!("runner protocol error (invalid chat delta JSON: {e})");
+                                process.fail_protocol(msg.clone()).await;
+                                let _ = tx.send(Err(MelstrideError::RunnerCrashed(msg))).await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(ProcessStreamEvent::Done(payload)) => {
+                        if let Err(e) = serde_json::from_slice::<ChatDone>(&payload) {
+                            let msg =
+                                format!("runner protocol error (invalid chat done JSON: {e})");
+                            process.fail_protocol(msg.clone()).await;
+                            let _ = tx.send(Err(MelstrideError::RunnerCrashed(msg))).await;
+                        }
+                        return;
+                    }
+                    Ok(ProcessStreamEvent::Err(error)) => {
+                        let _ = tx.send(Err(map_chat_runner_error(error))).await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +502,18 @@ mod tests {
             message: "decoder failed".into(),
         });
         assert!(matches!(inference, MelstrideError::Asr(m) if m == "decoder failed"));
+
+        let chat_invalid = map_chat_runner_error(RunnerError {
+            kind: RunnerErrorKind::InvalidInput,
+            message: "prompt too long".into(),
+        });
+        assert!(matches!(chat_invalid, MelstrideError::InvalidInput(m) if m == "prompt too long"));
+
+        let chat_inf = map_chat_runner_error(RunnerError {
+            kind: RunnerErrorKind::Inference,
+            message: "llama decode failed".into(),
+        });
+        assert!(matches!(chat_inf, MelstrideError::Polish(m) if m == "llama decode failed"));
     }
 
     #[test]

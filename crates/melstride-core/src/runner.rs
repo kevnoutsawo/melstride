@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::TranscriptionSegment;
+use crate::capability::ChatMessage;
 
 /// Wire protocol version. `melstride` rejects a runner reporting any other value.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -303,8 +304,8 @@ impl<'de> Deserialize<'de> for ReadyMessage {
     }
 }
 
-/// Request sent from `melstride` to a transcription runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Request sent from `melstride` to a subprocess runner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RunnerRequest {
     /// Followed immediately by one [`FrameKind::Pcm`] frame.
@@ -313,7 +314,16 @@ pub enum RunnerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
     },
-    /// Cancel a running or queued transcription request.
+    /// Generate a streamed chat reply from `messages`.
+    Chat {
+        id: u64,
+        messages: Vec<ChatMessage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature: Option<f32>,
+    },
+    /// Cancel a running or queued request.
     Cancel { id: u64 },
 }
 
@@ -451,6 +461,136 @@ impl<'de> Deserialize<'de> for RunnerResponse {
             let error: RunnerError =
                 serde_json::from_value(err_val).map_err(serde::de::Error::custom)?;
             Ok(RunnerResponse::Err { id, error })
+        }
+    }
+}
+
+/// Per-request compute timings reported by `melstride-runner-llama` (milliseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatRunnerTimings {
+    pub prompt_ms: f64,
+    pub decode_ms: f64,
+}
+
+/// Final completion summary returned in the terminal (`done: true`) chat frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatDone {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+    #[serde(default)]
+    pub timings: ChatRunnerTimings,
+}
+
+/// Streaming delta Payload (`done: false`) emitted by `melstride-runner-llama`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDelta {
+    pub delta: String,
+}
+
+/// Frame sent from `melstride-runner-llama` back to `melstride` for a chat request.
+///
+/// Zero or more [`ChatRunnerResponse::Delta`] frames (`ok: true, done: false`) are
+/// followed by exactly one terminal [`ChatRunnerResponse::Done`] (`ok: true, done: true`)
+/// or [`ChatRunnerResponse::Err`] (`ok: false`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatRunnerResponse {
+    Delta { id: u64, delta: String },
+    Done { id: u64, summary: ChatDone },
+    Err { id: u64, error: RunnerError },
+}
+
+impl ChatRunnerResponse {
+    pub fn id(&self) -> u64 {
+        match self {
+            ChatRunnerResponse::Delta { id, .. }
+            | ChatRunnerResponse::Done { id, .. }
+            | ChatRunnerResponse::Err { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ChatDeltaWire<'a> {
+    id: u64,
+    ok: bool,
+    done: bool,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatDoneWire<'a> {
+    id: u64,
+    ok: bool,
+    done: bool,
+    #[serde(flatten)]
+    summary: &'a ChatDone,
+}
+
+impl Serialize for ChatRunnerResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ChatRunnerResponse::Delta { id, delta } => ChatDeltaWire {
+                id: *id,
+                ok: true,
+                done: false,
+                delta,
+            }
+            .serialize(serializer),
+            ChatRunnerResponse::Done { id, summary } => ChatDoneWire {
+                id: *id,
+                ok: true,
+                done: true,
+                summary,
+            }
+            .serialize(serializer),
+            ChatRunnerResponse::Err { id, error } => ResponseErrWire {
+                id: *id,
+                ok: false,
+                error,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatRunnerResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let id = value
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("id"))?;
+        let ok = value
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| serde::de::Error::missing_field("ok"))?;
+        if ok {
+            let done = value
+                .get("done")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if done {
+                let summary: ChatDone =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(ChatRunnerResponse::Done { id, summary })
+            } else {
+                let delta = value
+                    .get("delta")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| serde::de::Error::missing_field("delta"))?
+                    .to_string();
+                Ok(ChatRunnerResponse::Delta { id, delta })
+            }
+        } else {
+            let err_val = value
+                .get("error")
+                .cloned()
+                .ok_or_else(|| serde::de::Error::missing_field("error"))?;
+            let error: RunnerError =
+                serde_json::from_value(err_val).map_err(serde::de::Error::custom)?;
+            Ok(ChatRunnerResponse::Err { id, error })
         }
     }
 }
@@ -707,5 +847,84 @@ mod tests {
         let future: ReadyMessage =
             serde_json::from_str(r#"{"ready": true, "protocol": 99}"#).unwrap();
         assert!(matches!(future, ReadyMessage::Ok(ok) if ok.protocol == 99));
+
+        let chat_req = RunnerRequest::Chat {
+            id: 11,
+            messages: vec![ChatMessage {
+                role: crate::capability::ChatRole::User,
+                content: "hello".into(),
+            }],
+            max_tokens: Some(32),
+            temperature: None,
+        };
+        let chat_val = serde_json::to_value(&chat_req).unwrap();
+        assert_eq!(
+            chat_val,
+            serde_json::json!({
+                "op": "chat",
+                "id": 11,
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 32,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RunnerRequest>(chat_val).unwrap(),
+            chat_req
+        );
+
+        let delta = ChatRunnerResponse::Delta {
+            id: 11,
+            delta: "Hi".into(),
+        };
+        let delta_val = serde_json::to_value(&delta).unwrap();
+        assert_eq!(
+            delta_val,
+            serde_json::json!({"id": 11, "ok": true, "done": false, "delta": "Hi"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatRunnerResponse>(delta_val).unwrap(),
+            delta
+        );
+
+        let done = ChatRunnerResponse::Done {
+            id: 11,
+            summary: ChatDone {
+                prompt_tokens: 9,
+                completion_tokens: 3,
+                timings: ChatRunnerTimings {
+                    prompt_ms: 12.5,
+                    decode_ms: 30.0,
+                },
+            },
+        };
+        let done_val = serde_json::to_value(&done).unwrap();
+        assert_eq!(
+            done_val,
+            serde_json::json!({
+                "id": 11,
+                "ok": true,
+                "done": true,
+                "prompt_tokens": 9,
+                "completion_tokens": 3,
+                "timings": {"prompt_ms": 12.5, "decode_ms": 30.0},
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatRunnerResponse>(done_val).unwrap(),
+            done
+        );
+
+        let chat_err = ChatRunnerResponse::Err {
+            id: 11,
+            error: RunnerError {
+                kind: RunnerErrorKind::InvalidInput,
+                message: "prompt too long".into(),
+            },
+        };
+        let err_val = serde_json::to_value(&chat_err).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ChatRunnerResponse>(err_val).unwrap(),
+            chat_err
+        );
     }
 }

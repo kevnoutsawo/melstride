@@ -13,10 +13,11 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use melstride_core::capability::{
-    Capability, ChatMessage, ChatRole, CostHint, ProviderDescriptor, RoutePolicy, Transcribe,
+    Capability, Chat, ChatMessage, ChatOptions, ChatRole, CostHint, ProviderDescriptor,
+    RoutePolicy, Transcribe,
 };
 use melstride_core::{MelstrideError, Transcription};
-use melstride_models::{ModelInfo, ModelKind};
+use melstride_models::{ModelInfo, ModelKind, ModelRuntime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -182,7 +183,7 @@ fn local_descriptor(m: &ModelInfo) -> ProviderDescriptor {
     ProviderDescriptor {
         id: m.reference.clone(),
         capabilities: vec![m.kind.capability()],
-        streaming: false,
+        streaming: m.kind == ModelKind::Polish,
         local: true,
         cost_hint: CostHint::Free,
     }
@@ -199,6 +200,22 @@ fn transcribe_candidates(st: &AppState) -> Vec<ProviderDescriptor> {
     local.sort_by_key(|m| m.id != st.preferred_asr && m.reference != st.preferred_asr);
     let mut out: Vec<ProviderDescriptor> = local.into_iter().map(local_descriptor).collect();
     if let Some(c) = &st.cloud_asr {
+        out.push(c.descriptor().clone());
+    }
+    out
+}
+
+/// Pulled GGUF chat models plus the configured `melstride-polish` provider.
+fn chat_candidates(st: &AppState) -> Vec<ProviderDescriptor> {
+    let mut out: Vec<ProviderDescriptor> = st
+        .registry
+        .by_kind(ModelKind::Polish)
+        .into_iter()
+        .filter(|_| st.local_chat_available)
+        .filter(|m| st.downloads.is_downloaded(m))
+        .map(local_descriptor)
+        .collect();
+    if let Some(c) = &st.chat {
         out.push(c.descriptor().clone());
     }
     out
@@ -229,12 +246,11 @@ pub async fn list_models(State(st): St) -> Json<Value> {
             })
         })
         .collect();
-    if let Some(c) = &st.chat {
-        let local = c.descriptor().local;
+    for d in chat_candidates(&st) {
         data.push(json!({
-            "id": POLISH_MODEL, "object": "model", "created": 0,
-            "owned_by": if local { "melstride" } else { "remote" },
-            "capability": "chat", "local": local,
+            "id": d.id, "object": "model", "created": 0,
+            "owned_by": if d.local { "melstride" } else { "remote" },
+            "capability": "chat", "local": d.local,
         }));
     }
     Json(json!({ "object": "list", "data": data }))
@@ -343,10 +359,12 @@ pub async fn transcriptions(
         Cloud(Arc<dyn Transcribe>),
     }
     impl HeldProvider {
-        fn as_transcribe(&self) -> &dyn Transcribe {
+        fn as_transcribe(&self) -> Result<&dyn Transcribe, ApiError> {
             match self {
-                HeldProvider::Local(lease) => &*lease.provider,
-                HeldProvider::Cloud(cloud) => &**cloud,
+                HeldProvider::Local(lease) => lease.provider.as_transcribe().ok_or_else(|| {
+                    ApiError::internal("loaded model is not a transcription provider")
+                }),
+                HeldProvider::Cloud(cloud) => Ok(&**cloud),
             }
         }
     }
@@ -371,7 +389,7 @@ pub async fn transcriptions(
         false => None,
     };
     let t2 = Instant::now();
-    let result = held.as_transcribe().transcribe(audio, language).await;
+    let result = held.as_transcribe()?.transcribe(audio, language).await;
     let t3 = Instant::now();
     drop((permit, held));
     let t = result.map_err(ApiError::from)?;
@@ -503,6 +521,14 @@ pub struct ChatRequest {
     messages: Vec<RawMessage>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    keep_alive: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -542,52 +568,163 @@ pub async fn chat_completions(
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(json_err)?;
+    let requested_raw = req.model.trim();
+    if requested_raw.is_empty() {
+        return Err(ApiError::bad_request("missing 'model'"));
+    }
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request("messages must not be empty"));
+    }
+    let max_tokens = req.max_completion_tokens.or(req.max_tokens);
+    if max_tokens == Some(0) {
+        return Err(ApiError::bad_request("max_tokens must be at least 1"));
+    }
+    if let Some(t) = req.temperature
+        && (!t.is_finite() || !(0.0..=2.0).contains(&t))
+    {
+        return Err(ApiError::bad_request(
+            "temperature must be between 0.0 and 2.0",
+        ));
+    }
+    let keep_alive = match req.keep_alive.as_deref() {
+        Some(v) => Some(parse_keep_alive(v).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+
     let messages = req
         .messages
         .into_iter()
         .map(to_message)
         .collect::<Result<Vec<_>, _>>()?;
-    if let Ok(info) = st.registry.resolve(&req.model)
-        && info.kind == ModelKind::Polish
-    {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            format!(
-                "'{}' needs the ggml runner (Phase 4); use model '{POLISH_MODEL}' for now",
-                info.reference
-            ),
-        ));
-    }
-    let provider = st.chat.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no_model",
-            "no chat provider: polish is disabled or set to passthrough in config.toml",
-        )
-    })?;
-    let candidates = [provider.descriptor().clone()];
-    route(
+    let options = ChatOptions {
+        max_tokens,
+        temperature: req.temperature,
+    };
+
+    // Explicit model routing: resolve registered chat models to their canonical
+    // reference; never auto-pick a default chat model.
+    let (requested, local_info) = match st.registry.resolve(requested_raw) {
+        Ok(info) if info.kind != ModelKind::Polish => {
+            return Err(ApiError::bad_request(format!(
+                "'{requested_raw}' is a {:?} model, not a chat model",
+                info.kind.capability()
+            )));
+        }
+        Ok(info) if info.runtime != ModelRuntime::LlamaCpp => {
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_implemented",
+                format!(
+                    "'{}' uses unsupported chat runtime {}",
+                    info.reference, info.runtime
+                ),
+            ));
+        }
+        Ok(info) if !st.downloads.is_downloaded(info) => {
+            return Err(ApiError::not_found(format!(
+                "model '{}' is not pulled — POST /api/pull {{\"model\":\"{}\"}}",
+                info.reference, info.reference
+            )));
+        }
+        Ok(_) if !st.local_chat_available && st.routing.chat != RoutePolicy::Cloud => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runner_unavailable",
+                "Install the CPU llama.cpp runner and restart Melstride",
+            ));
+        }
+        Ok(info) => (info.reference.clone(), Some(info)),
+        Err(_) => {
+            if requested_raw == POLISH_MODEL && st.chat.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no_model",
+                    "no chat provider: polish is disabled or set to passthrough in config.toml",
+                ));
+            }
+            (requested_raw.to_string(), None)
+        }
+    };
+
+    let candidates = chat_candidates(&st);
+    let chosen = route(
         &candidates,
-        Some(req.model.as_str()),
+        Some(requested.as_str()),
         Capability::Chat,
         st.routing.chat,
     )?;
 
-    let permit = match provider.descriptor().local {
-        true => Some(st.scheduler.gate.acquire(priority(&headers)).await),
+    /// Holds either a scheduler lease (without cloning `lease.provider`, preserving
+    /// `strong_count == 2` on `keep_alive = 0`) or the configured polish provider.
+    enum HeldChat {
+        Local(Lease),
+        Polish(Arc<dyn Chat>),
+    }
+    impl HeldChat {
+        fn as_chat(&self) -> Result<&dyn Chat, ApiError> {
+            match self {
+                HeldChat::Local(lease) => lease
+                    .provider
+                    .as_chat()
+                    .ok_or_else(|| ApiError::internal("loaded model is not a chat provider")),
+                HeldChat::Polish(chat) => Ok(&**chat),
+            }
+        }
+    }
+
+    let prio = priority(&headers);
+    let t0 = Instant::now();
+    let held = if let Some(info) = local_info {
+        let lease = st
+            .scheduler
+            .acquire(info, st.downloads.model_path(info), keep_alive, prio)
+            .await?;
+        HeldChat::Local(lease)
+    } else {
+        let polish = st
+            .chat
+            .clone()
+            .ok_or_else(|| ApiError::internal("chat provider vanished"))?;
+        HeldChat::Polish(polish)
+    };
+    let t1 = Instant::now();
+    let permit = match chosen.local {
+        true => Some(st.scheduler.gate.acquire(prio).await),
         false => None,
     };
-    let mut rx = provider.chat(messages);
-    let (id, created, model) = (format!("chatcmpl-{}", unix_now()), unix_now(), req.model);
+    let t2 = Instant::now();
+    let mut rx = held.as_chat()?.chat_with(messages, options);
+    let (id, created, model) = (
+        format!("chatcmpl-{}", unix_now()),
+        unix_now(),
+        chosen.id.clone(),
+    );
+    let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
 
     if !req.stream {
         let mut content = String::new();
+        let mut stream_err = None;
         while let Some(delta) = rx.recv().await {
-            content.push_str(&delta.map_err(ApiError::internal)?);
+            match delta {
+                Ok(piece) => content.push_str(&piece),
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
         }
-        drop(permit);
-        return Ok(Json(json!({
+        let t3 = Instant::now();
+        drop((rx, permit, held));
+        if let Some(e) = stream_err {
+            return Err(ApiError::from(e));
+        }
+        let timing = format!(
+            "load;dur={:.2}, queue;dur={:.2}, chat;dur={:.2}",
+            ms(t0, t1),
+            ms(t1, t2),
+            ms(t2, t3)
+        );
+        let mut resp = Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model,
             "choices": [{
                 "index": 0,
@@ -595,8 +732,24 @@ pub async fn chat_completions(
                 "finish_reason": "stop",
             }],
         }))
-        .into_response());
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&timing) {
+            resp.headers_mut().insert("server-timing", v);
+        }
+        return Ok(resp);
     }
+
+    // Await the first stream item before committing HTTP 200 SSE headers so
+    // pre-stream validation, crash (502), and timeout (504) errors return
+    // proper OpenAI HTTP status codes.
+    let first_item = match rx.recv().await {
+        Some(Ok(text)) => Some(text),
+        Some(Err(e)) => {
+            drop((rx, permit, held));
+            return Err(ApiError::from(e));
+        }
+        None => None,
+    };
 
     let chunk = move |delta: Value, finish: Value| {
         json!({
@@ -605,35 +758,80 @@ pub async fn chat_completions(
         })
         .to_string()
     };
-    // States: 0 = first delta, 1 = later deltas, 2 = send [DONE], 3 = end.
-    // The permit lives in the stream state, so the slot is held until the
-    // last token is out.
-    let stream = futures_util::stream::unfold((rx, permit, 0u8), move |(mut rx, permit, s)| {
-        let chunk = chunk.clone();
-        async move {
-            let event = |data: String| Ok::<_, Infallible>(Event::default().data(data));
-            match s {
-                0 | 1 => match rx.recv().await {
-                    Some(Ok(text)) => {
-                        let delta = if s == 0 {
-                            json!({ "role": "assistant", "content": text })
-                        } else {
-                            json!({ "content": text })
-                        };
-                        Some((event(chunk(delta, Value::Null)), (rx, permit, 1)))
+
+    enum SseState {
+        First(String),
+        Streaming,
+        Stop,
+        Done,
+        End,
+    }
+
+    let init_state = match first_item {
+        Some(text) => SseState::First(text),
+        None => SseState::Stop,
+    };
+
+    // Keep `(rx, permit, held)` inside the stream state so residency and the
+    // inference slot are held until `[DONE]` or client disconnect.
+    let stream = futures_util::stream::unfold(
+        (rx, permit, Some(held), init_state),
+        move |(mut rx, permit, held, state)| {
+            let chunk = chunk.clone();
+            async move {
+                let event = |data: String| Ok::<_, Infallible>(Event::default().data(data));
+                match state {
+                    SseState::First(text) => {
+                        let delta = json!({ "role": "assistant", "content": text });
+                        Some((
+                            event(chunk(delta, Value::Null)),
+                            (rx, permit, held, SseState::Streaming),
+                        ))
                     }
-                    Some(Err(e)) => {
-                        let err = json!({ "error": { "message": e.to_string(), "type": "server_error" } });
-                        Some((event(err.to_string()), (rx, permit, 2)))
+                    SseState::Streaming => match rx.recv().await {
+                        Some(Ok(text)) => {
+                            let delta = json!({ "content": text });
+                            Some((
+                                event(chunk(delta, Value::Null)),
+                                (rx, permit, held, SseState::Streaming),
+                            ))
+                        }
+                        Some(Err(e)) => {
+                            let api_err = ApiError::from(e);
+                            let err = json!({
+                                "error": {
+                                    "message": api_err.message,
+                                    "type": api_err.kind,
+                                }
+                            });
+                            Some((event(err.to_string()), (rx, permit, held, SseState::Done)))
+                        }
+                        None => Some((
+                            event(chunk(json!({}), json!("stop"))),
+                            (rx, permit, held, SseState::Done),
+                        )),
+                    },
+                    SseState::Stop => Some((
+                        event(chunk(
+                            json!({ "role": "assistant", "content": "" }),
+                            json!("stop"),
+                        )),
+                        (rx, permit, held, SseState::Done),
+                    )),
+                    SseState::Done => {
+                        Some((event("[DONE]".into()), (rx, None, None, SseState::End)))
                     }
-                    None => Some((event(chunk(json!({}), json!("stop"))), (rx, permit, 2))),
-                },
-                2 => Some((event("[DONE]".into()), (rx, None, 3))),
-                _ => None,
+                    SseState::End => None,
+                }
             }
-        }
-    });
-    Ok(Sse::new(stream).into_response())
+        },
+    );
+    let timing = format!("load;dur={:.2}, queue;dur={:.2}", ms(t0, t1), ms(t1, t2));
+    let mut resp = Sse::new(stream).into_response();
+    if let Ok(v) = HeaderValue::from_str(&timing) {
+        resp.headers_mut().insert("server-timing", v);
+    }
+    Ok(resp)
 }
 
 // ── Ollama-style model management ────────────────────────────────────

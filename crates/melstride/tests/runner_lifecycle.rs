@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use melstride::runner::{RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN};
-use melstride::scheduler::{KeepAlive, Loader, MemProbe, Scheduler};
+use melstride::runner::{
+    LLAMA_RUNNER_BIN, RunnerChat, RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN,
+};
+use melstride::scheduler::{KeepAlive, LoadedProvider, Loader, MemProbe, Scheduler};
 use melstride::security::Security;
 use melstride::serve::{model_loader, spawn_preload};
 use melstride::{AppState, Profile, router};
-use melstride_core::capability::Transcribe;
+use melstride_core::capability::{Provider, Transcribe};
 use melstride_core::config::RoutingConfig;
 use melstride_core::runner::PROTOCOL_VERSION;
 use melstride_models::{DownloadManager, HardwareProfile, ModelInfo, ModelRegistry};
@@ -31,15 +33,14 @@ fn runner_bin_dir() -> PathBuf {
         .parent()
         .expect("melstride binary has parent directory")
         .to_path_buf();
-    let runner = dir.join(format!(
-        "{TRANSCRIBE_RUNNER_BIN}{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    assert!(
-        runner.is_file(),
-        "expected runner binary at {} — run `cargo build --workspace`",
-        runner.display()
-    );
+    for bin in [TRANSCRIBE_RUNNER_BIN, LLAMA_RUNNER_BIN] {
+        let runner = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            runner.is_file(),
+            "expected runner binary at {} — run `cargo build --workspace`",
+            runner.display()
+        );
+    }
     dir
 }
 
@@ -107,6 +108,7 @@ fn build_fixture(
         hw: HardwareProfile::default(),
         scheduler: Scheduler::new(loader, mem_probe, 0, keep_alive, parallel),
         routing: RoutingConfig::default(),
+        local_chat_available: true,
         preferred_asr: models.first().copied().unwrap_or("parakeet:0.6b-v3").into(),
         cloud_asr: None,
         chat: None,
@@ -408,7 +410,7 @@ async fn crash_returns_502_with_stderr_tail_and_next_request_respawns() {
         let runner = tokio::runtime::Handle::current()
             .block_on(RunnerTranscriber::spawn(info, path, None, &opts))?;
         pids_l.lock().unwrap().push(runner.info().pid);
-        Ok(Arc::new(runner) as Arc<dyn Transcribe>)
+        Ok(LoadedProvider::transcribe(runner))
     });
 
     let f = build_fixture(
@@ -1620,5 +1622,464 @@ async fn ipc_microbenchmark_10s_pcm_200_round_trips() {
         percentile(&durations_ms, 90.0),
         percentile(&durations_ms, 95.0),
         durations_ms[durations_ms.len() - 1],
+    );
+}
+
+fn chat_req(body: Value) -> Request<Body> {
+    Request::post("/v1/chat/completions")
+        .header(header::HOST, "localhost:7342")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn chat_runner_serves_plain_and_sse_completions_ps_and_keep_alive_zero() {
+    let pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner_loader = model_loader(None, fake_opts(&[]));
+    let pids_rec = Arc::clone(&pids);
+    let loader: Loader = Arc::new(move |info: &ModelInfo, path: &Path| {
+        let provider = inner_loader(info, path)?;
+        if let Some(ri) = provider.runner_info() {
+            pids_rec.lock().unwrap().push(ri.pid);
+        }
+        Ok(provider)
+    });
+
+    let f = build_fixture(
+        "chat-basic",
+        &["qwen2.5:0.5b", "llama3.2:1b"],
+        loader,
+        Arc::new(|| 16 * 1024),
+        None,
+        1,
+        Profile::Desktop,
+    );
+
+    // Pulled GGUF chat models appear in GET /v1/models with capability = chat.
+    let (status, _, models_body) = send(&f.app, get_req("/v1/models")).await;
+    assert_eq!(status, StatusCode::OK);
+    let models_json: Value = serde_json::from_str(&models_body).unwrap();
+    let chat_ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["capability"] == "chat")
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(chat_ids, vec!["qwen2.5:0.5b", "llama3.2:1b"]);
+
+    // Plain JSON chat completion via bare model reference (`qwen2.5` -> `qwen2.5:0.5b`).
+    let (status, headers, body) = send(
+        &f.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hello rust runner"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let timing = headers["server-timing"].to_str().unwrap();
+    for stage in ["load", "queue", "chat"] {
+        assert!(
+            parse_stage_ms(timing, stage).is_some(),
+            "missing '{stage}' in chat Server-Timing: {timing}"
+        );
+    }
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["model"], "qwen2.5:0.5b");
+    assert_eq!(
+        v["choices"][0]["message"]["content"],
+        "fake chat: hello rust runner"
+    );
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+
+    // `/api/ps` exposes the live llama runner PID and chat capability metadata.
+    let (_, _, ps_body) = send(&f.app, get_req("/api/ps")).await;
+    let ps: Value = serde_json::from_str(&ps_body).unwrap();
+    let entry = &ps["models"][0];
+    assert_eq!(entry["name"], "qwen2.5:0.5b");
+    assert_eq!(entry["backend"], "cpu");
+    assert_eq!(entry["threads"], 4);
+    assert_eq!(entry["details"]["capability"], "chat");
+    let qwen_pid = entry["pid"].as_u64().unwrap() as u32;
+    assert!(qwen_pid > 0);
+    #[cfg(target_os = "linux")]
+    assert!(pid_alive(qwen_pid));
+
+    // SSE streaming reuses the warm qwen2.5:0.5b runner PID and streams token chunks.
+    let (status, headers, sse) = send(
+        &f.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream these words"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse}");
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let events: Vec<&str> = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.last(), Some(&"[DONE]"));
+    assert!(events.len() >= 5, "expected multi-token SSE stream: {sse}");
+    let mut assembled = String::new();
+    for (idx, ev) in events[..events.len() - 1].iter().enumerate() {
+        let chunk: Value = serde_json::from_str(ev).unwrap();
+        if idx == 0 {
+            assert_eq!(chunk["choices"][0]["delta"]["role"], "assistant");
+        }
+        if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+            assembled.push_str(piece);
+        }
+    }
+    assert_eq!(assembled, "fake chat: stream these words");
+    let stop_chunk: Value = serde_json::from_str(events[events.len() - 2]).unwrap();
+    assert_eq!(stop_chunk["choices"][0]["finish_reason"], "stop");
+
+    // `keep_alive: "0"` on llama3.2:1b unloads and terminates its runner process after SSE completes.
+    let (status, _, sse2) = send(
+        &f.app,
+        chat_req(serde_json::json!({
+            "model": "llama3.2:1b",
+            "stream": true,
+            "keep_alive": "0",
+            "max_tokens": 2,
+            "messages": [{"role": "user", "content": "one two three"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse2}");
+    let recorded = pids.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], qwen_pid);
+    let llama_pid = recorded[1];
+    assert_ne!(qwen_pid, llama_pid);
+
+    let (_, _, ps_after) = send(&f.app, get_req("/api/ps")).await;
+    let ps_after: Value = serde_json::from_str(&ps_after).unwrap();
+    let resident_names: Vec<&str> = ps_after["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert_eq!(resident_names, vec!["qwen2.5:0.5b"]);
+    #[cfg(target_os = "linux")]
+    assert!(
+        wait_until_exited(llama_pid, Duration::from_secs(2)).await,
+        "llama3.2:1b runner pid {llama_pid} survived keep_alive=0"
+    );
+}
+
+#[tokio::test]
+async fn shared_scheduler_coexistence_lru_eviction_and_dictation_protection_across_asr_and_chat() {
+    // qwen2.5:0.5b (~468 MiB file) estimates ~649 MB.
+    // whisper:small (~465 MiB file) estimates ~645 MB.
+    // llama3.2:1b (~770 MiB file) estimates ~1026 MB.
+    let free_mb = Arc::new(AtomicU64::new(1600));
+    let free_probe = Arc::clone(&free_mb);
+    let mem_probe: MemProbe = Arc::new(move || free_probe.load(Ordering::SeqCst));
+
+    let f = build_fixture(
+        "shared-asr-chat",
+        &[
+            "whisper:tiny",
+            "whisper:small",
+            "qwen2.5:0.5b",
+            "llama3.2:1b",
+        ],
+        model_loader(Some("en".into()), fake_opts(&[])),
+        mem_probe,
+        None,
+        1,
+        Profile::Desktop,
+    );
+
+    // 1. Load whisper:tiny (ASR) and qwen2.5:0.5b (Chat) simultaneously on the shared scheduler.
+    let (status, _, body) = send(
+        &f.app,
+        transcribe_req(&[("model", "whisper:tiny")], &wav(0.1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = send(
+        &f.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "messages": [{"role": "user", "content": "coexist"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (_, _, ps_both) = send(&f.app, get_req("/api/ps")).await;
+    let ps_both: Value = serde_json::from_str(&ps_both).unwrap();
+    let models = ps_both["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "{ps_both}");
+    let qwen_pid = models.iter().find(|m| m["name"] == "qwen2.5:0.5b").unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    let tiny_pid = models.iter().find(|m| m["name"] == "whisper:tiny").unwrap()["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    assert_ne!(qwen_pid, tiny_pid);
+
+    // Touch whisper:tiny again so qwen2.5:0.5b becomes the oldest idle model,
+    // then reduce free RAM to 200 MB so loading whisper:small (dictation) evicts qwen2.5:0.5b.
+    let (status, _, _) = send(
+        &f.app,
+        transcribe_req(&[("model", "whisper:tiny")], &wav(0.1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    free_mb.store(200, Ordering::SeqCst);
+
+    let mut dict_req = transcribe_req(&[("model", "whisper:small")], &wav(0.1));
+    dict_req
+        .headers_mut()
+        .insert("x-melstride-priority", "dictation".parse().unwrap());
+    let (status, _, body) = send(&f.app, dict_req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    #[cfg(target_os = "linux")]
+    assert!(
+        wait_until_exited(qwen_pid, Duration::from_secs(2)).await,
+        "evicted chat runner pid {qwen_pid} remained alive"
+    );
+
+    // Now drop whisper:tiny and set free RAM to 200 MB: only dictation-pinned whisper:small
+    // (~645 MB) is resident. An API chat load for llama3.2:1b (~1026 MB) must NOT evict
+    // the dictation ASR model and must fail with 503 SERVICE_UNAVAILABLE.
+    f.state.scheduler.unload("whisper:tiny");
+    let (_, _, ps_dict) = send(&f.app, get_req("/api/ps")).await;
+    let ps_dict: Value = serde_json::from_str(&ps_dict).unwrap();
+    let small_pid = ps_dict["models"][0]["pid"].as_u64().unwrap() as u32;
+
+    let (status, _, err_body) = send(
+        &f.app,
+        chat_req(serde_json::json!({
+            "model": "llama3.2:1b",
+            "messages": [{"role": "user", "content": "try evict dictation"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{err_body}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        pid_alive(small_pid),
+        "dictation ASR runner pid {small_pid} was killed by failed API chat load"
+    );
+}
+
+#[tokio::test]
+async fn chat_runner_cancels_for_dictation_and_handles_crash_mid_stream_timeout_and_ctx_limit() {
+    // 1. Cancellation: aborting an in-flight slow chat completion cancels `melstride-runner-llama`
+    //    and releases the priority gate so a queued dictation transcription runs promptly.
+    let f_cancel = build_fixture(
+        "chat-cancel",
+        &["whisper:tiny", "qwen2.5:0.5b"],
+        model_loader(None, fake_opts(&["--fake-delay-ms", "2000"])),
+        Arc::new(|| 16 * 1024),
+        None,
+        1,
+        Profile::Desktop,
+    );
+    // Warm both runners first so neither pays spawn jitter during the race.
+    for r in ["whisper:tiny", "qwen2.5:0.5b"] {
+        let info = f_cancel.state.registry.resolve(r).unwrap().clone();
+        let path = f_cancel.state.downloads.model_path(&info);
+        let warm = f_cancel
+            .state
+            .scheduler
+            .acquire(&info, path, None, melstride::scheduler::Priority::Api)
+            .await
+            .unwrap();
+        drop(warm);
+    }
+
+    let app_chat = f_cancel.app.clone();
+    let chat_task = tokio::spawn(async move {
+        send(
+            &app_chat,
+            chat_req(serde_json::json!({
+                "model": "qwen2.5:0.5b",
+                "messages": [{"role": "user", "content": "slow generation"}]
+            })),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let audio = wav(0.1);
+    let app_dict = f_cancel.app.clone();
+    let dict_task = tokio::spawn(async move {
+        let mut req = transcribe_req(&[("model", "whisper:tiny")], &audio);
+        req.headers_mut()
+            .insert("x-melstride-priority", "dictation".parse().unwrap());
+        send(&app_dict, req).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let dropped_at = Instant::now();
+    chat_task.abort();
+    let _ = chat_task.await;
+
+    let (status, _, body) = dict_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        dropped_at.elapsed() < Duration::from_millis(2800),
+        "queued dictation waited for cancelled chat completion: {:?}",
+        dropped_at.elapsed()
+    );
+    drop(f_cancel);
+
+    // 2. Crash before first token (502), mid-stream SSE crash (SSE error + respawn), and
+    //    context-window limit (400 InvalidInput without killing the runner).
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawns_l = Arc::clone(&spawns);
+    let pids_l = Arc::clone(&pids);
+    let f_fault = build_fixture(
+        "chat-fault",
+        &["qwen2.5:0.5b"],
+        Arc::new(move |info, path| {
+            let n = spawns_l.fetch_add(1, Ordering::SeqCst);
+            let opts = match n {
+                0 => fake_opts(&["--fake-crash-after", "1"]),
+                1 => fake_opts(&["--fake-crash-mid-stream"]),
+                _ => fake_opts(&["--ctx-size", "8"]),
+            };
+            let runner =
+                tokio::runtime::Handle::current().block_on(RunnerChat::spawn(info, path, &opts))?;
+            pids_l.lock().unwrap().push(runner.info().pid);
+            Ok(LoadedProvider::chat(runner))
+        }),
+        Arc::new(|| 16 * 1024),
+        None,
+        1,
+        Profile::Desktop,
+    );
+
+    // Spawn 0 crashes before first token -> 502 runner_crashed with stderr tail.
+    let (status, _, body) = send(
+        &f_fault.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["type"], "runner_crashed");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("deliberate crash"),
+        "{body}"
+    );
+
+    // Spawn 1 emits one SSE delta then crashes mid-stream -> SSE carries runner_crashed error + [DONE].
+    let (status, _, sse) = send(
+        &f_fault.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "stream": true,
+            "messages": [{"role": "user", "content": "crash mid stream"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse}");
+    assert!(
+        sse.contains("runner_crashed"),
+        "expected SSE error event: {sse}"
+    );
+    assert!(sse.contains("[DONE]"), "expected terminal [DONE]: {sse}");
+
+    // Spawn 2 (`--ctx-size 8`) recovers on a fresh PID, rejects an over-context prompt with 400,
+    // and remains healthy on that same PID for a short prompt.
+    let (status, _, long_err) = send(
+        &f_fault.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "messages": [{"role": "user", "content": "one two three four five six seven eight nine ten"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{long_err}");
+    assert!(long_err.contains("prompt too long"), "{long_err}");
+
+    let (status, _, short_ok) = send(
+        &f_fault.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{short_ok}");
+
+    let recorded = pids.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "over-context 400 must not respawn runner"
+    );
+    assert_ne!(recorded[0], recorded[1]);
+    assert_ne!(recorded[1], recorded[2]);
+    drop(f_fault);
+
+    // 3. Hung chat runner beyond deadline returns 504 `runner_timeout` and kills the hung PID.
+    let mut timeout_opts = fake_opts(&["--fake-delay-ms", "5000", "--fake-ignore-cancel"]);
+    timeout_opts.deadline_base = Duration::from_millis(200);
+    let timeout_pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner_timeout = model_loader(None, timeout_opts);
+    let timeout_pids_l = Arc::clone(&timeout_pids);
+    let f_timeout = build_fixture(
+        "chat-timeout",
+        &["qwen2.5:0.5b"],
+        Arc::new(move |info, path| {
+            let p = inner_timeout(info, path)?;
+            if let Some(ri) = p.runner_info() {
+                timeout_pids_l.lock().unwrap().push(ri.pid);
+            }
+            Ok(p)
+        }),
+        Arc::new(|| 16 * 1024),
+        None,
+        1,
+        Profile::Desktop,
+    );
+    let (status, _, body) = send(
+        &f_timeout.app,
+        chat_req(serde_json::json!({
+            "model": "qwen2.5:0.5b",
+            "messages": [{"role": "user", "content": "hang"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["type"],
+        "runner_timeout"
+    );
+    let hung_pid = timeout_pids.lock().unwrap()[0];
+    #[cfg(target_os = "linux")]
+    assert!(
+        wait_until_exited(hung_pid, Duration::from_secs(2)).await,
+        "timed-out chat runner pid {hung_pid} was not killed"
     );
 }

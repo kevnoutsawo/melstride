@@ -7,16 +7,16 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use melstride::scheduler::{Loader, Scheduler};
+use melstride::scheduler::{LoadedProvider, Loader, Scheduler};
 use melstride::security::Security;
 use melstride::{AppState, POLISH_MODEL, Profile, router};
 use melstride_core::capability::{
-    BoxFuture, Capability, CostHint, Provider, ProviderDescriptor, RoutePolicy, Transcribe,
-    TranscribeSession,
+    BoxFuture, Capability, Chat, ChatMessage, ChatOptions, ChatRole, CostHint, Provider,
+    ProviderDescriptor, ResultStream, RoutePolicy, Transcribe, TranscribeSession,
 };
 use melstride_core::config::RoutingConfig;
 use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};
-use melstride_models::{DownloadManager, HardwareProfile, ModelInfo, ModelRegistry};
+use melstride_models::{DownloadManager, HardwareProfile, ModelInfo, ModelKind, ModelRegistry};
 use melstride_polish::{PassthroughBackend, PolishChat, PolishContext};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -51,6 +51,35 @@ impl Transcribe for FakeAsr {
     }
     fn start_session(&self) -> TranscribeSession {
         unimplemented!()
+    }
+}
+
+struct FakeChat(ProviderDescriptor);
+
+impl Provider for FakeChat {
+    fn descriptor(&self) -> &ProviderDescriptor {
+        &self.0
+    }
+}
+
+impl Chat for FakeChat {
+    fn chat(&self, messages: Vec<ChatMessage>) -> ResultStream<String> {
+        self.chat_with(messages, ChatOptions::default())
+    }
+
+    fn chat_with(&self, messages: Vec<ChatMessage>, options: ChatOptions) -> ResultStream<String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let user = messages
+            .into_iter()
+            .rfind(|m| m.role == ChatRole::User)
+            .map(|m| m.content)
+            .unwrap_or_default();
+        let pieces = ["gguf:", " ", user.as_str()];
+        let limit = options.max_tokens.unwrap_or(16) as usize;
+        for piece in pieces.into_iter().take(limit) {
+            let _ = tx.try_send(Ok(piece.to_string()));
+        }
+        rx
     }
 }
 
@@ -97,13 +126,23 @@ fn fixture_with_security(name: &str, profile: Profile, security: Security) -> Fi
         .unwrap();
 
     let loader: Loader = Arc::new(|info: &ModelInfo, _: &Path| {
-        Ok(Arc::new(FakeAsr(ProviderDescriptor {
-            id: info.reference.clone(),
-            capabilities: vec![Capability::Transcribe],
-            streaming: false,
-            local: true,
-            cost_hint: CostHint::Free,
-        })) as Arc<dyn Transcribe>)
+        if info.kind == ModelKind::Polish {
+            Ok(LoadedProvider::chat(FakeChat(ProviderDescriptor {
+                id: info.reference.clone(),
+                capabilities: vec![Capability::Chat],
+                streaming: true,
+                local: true,
+                cost_hint: CostHint::Free,
+            })))
+        } else {
+            Ok(LoadedProvider::transcribe(FakeAsr(ProviderDescriptor {
+                id: info.reference.clone(),
+                capabilities: vec![Capability::Transcribe],
+                streaming: false,
+                local: true,
+                cost_hint: CostHint::Free,
+            })))
+        }
     });
     let chat = PolishChat::new(
         Arc::new(PassthroughBackend::new()),
@@ -119,6 +158,7 @@ fn fixture_with_security(name: &str, profile: Profile, security: Security) -> Fi
         hw: HardwareProfile::default(),
         scheduler: Scheduler::new(loader, Arc::new(|| 1 << 20), 0, None, 1),
         routing: RoutingConfig::default(),
+        local_chat_available: true,
         preferred_asr: "whisper-tiny".into(),
         cloud_asr: None,
         chat: Some(Arc::new(chat)),
@@ -605,7 +645,92 @@ async fn chat_completions_plain_and_sse() {
         post_json("/v1/chat/completions", body(false, "llama3.2:1b")),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{resp}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    assert!(resp.contains("not pulled"), "{resp}");
+
+    // Registered transcription model passed to chat completions -> 400.
+    let (status, _, resp) = send(
+        &f.app,
+        post_json("/v1/chat/completions", body(false, "whisper:tiny")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp.contains("not a chat model"), "{resp}");
+
+    // Parameter validation errors -> 400.
+    for invalid in [
+        serde_json::json!({"model": "", "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": POLISH_MODEL, "messages": []}),
+        serde_json::json!({"model": POLISH_MODEL, "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": POLISH_MODEL, "temperature": 2.5, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": POLISH_MODEL, "keep_alive": "soon", "messages": [{"role": "user", "content": "hi"}]}),
+    ] {
+        let (status, _, err_body) = send(&f.app, post_json("/v1/chat/completions", invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err_body}");
+    }
+
+    // Install sparse `qwen2.5:0.5b` and route explicit registered GGUF chat model
+    // (exact reference, bare name, plain JSON, SSE streaming, /v1/models, /api/ps).
+    let qwen = f.state.registry.resolve("qwen2.5:0.5b").unwrap();
+    let qwen_path = f.state.downloads.model_path(qwen);
+    std::fs::create_dir_all(qwen_path.parent().unwrap()).unwrap();
+    std::fs::File::create(&qwen_path)
+        .unwrap()
+        .set_len(qwen.size_bytes)
+        .unwrap();
+
+    let (_, _, models_body) = send(&f.app, get("/v1/models")).await;
+    let model_ids: Vec<String> = serde_json::from_str::<Value>(&models_body).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        model_ids.contains(&"qwen2.5:0.5b".to_string()),
+        "{models_body}"
+    );
+
+    let (status, headers, resp) = send(
+        &f.app,
+        post_json("/v1/chat/completions", body(false, "qwen2.5")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(
+        headers["server-timing"]
+            .to_str()
+            .unwrap()
+            .contains("chat;dur=")
+    );
+    let v: Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(v["model"], "qwen2.5:0.5b");
+    assert_eq!(
+        v["choices"][0]["message"]["content"],
+        "gguf: um hello there"
+    );
+
+    let (status, _, sse) = send(
+        &f.app,
+        post_json("/v1/chat/completions", body(true, "qwen2.5:0.5b")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse}");
+    let events: Vec<&str> = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.last(), Some(&"[DONE]"));
+    assert!(events.len() >= 4, "expected streamed chunks: {sse}");
+    let c0: Value = serde_json::from_str(events[0]).unwrap();
+    assert_eq!(c0["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(c0["choices"][0]["delta"]["content"], "gguf:");
+
+    let (_, _, ps_body) = send(&f.app, get("/api/ps")).await;
+    let ps: Value = serde_json::from_str(&ps_body).unwrap();
+    assert_eq!(ps["models"][0]["name"], "qwen2.5:0.5b");
+    assert_eq!(ps["models"][0]["details"]["capability"], "chat");
+
     let (status, _, _) = send(
         &f.app,
         post_json("/v1/chat/completions", body(false, "gpt-4o")),
@@ -632,6 +757,7 @@ async fn routing_policy_is_enforced_per_capability() {
         scheduler: f.state.scheduler.clone(),
         chat: f.state.chat.clone(),
         security: f.state.security.clone(),
+        local_chat_available: true,
         preferred_asr: String::new(),
         pulls: Default::default(),
         hw: HardwareProfile::default(),

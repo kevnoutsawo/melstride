@@ -110,7 +110,7 @@ shape for `/v1/*` and the Ollama shape for `/api/*`.
 | 413 | Upload over `max_upload_mb` (transcriptions) or 1 MiB (JSON endpoints) |
 | 415 | Audio is not WAV |
 | 500 | Server error, missing runner binary, or runner protocol mismatch (message includes fix) |
-| 501 | Chat with a registry GGUF model (needs the Phase 4 llama.cpp runner) |
+| 501 | Unsupported model runtime |
 | 502 | Runner subprocess crashed (`type: "runner_crashed"`, includes stderr tail) |
 | 503 | No model available under the policy, or not enough free RAM to load one |
 | 504 | Runner subprocess exceeded deadline (`type: "runner_timeout"`) |
@@ -135,9 +135,9 @@ curl -s $U/openapi.json | jq '.paths | keys'
 
 ### `GET /v1/models`
 
-Models you can call right now: pulled transcription models (the configured
-default first), the cloud transcriber if routing allows it and a key is set,
-and the chat model `melstride-polish`.
+Lists downloaded transcription and GGUF chat models, plus configured
+providers allowed by routing. Downloaded chat weights appear even if the
+optional llama.cpp runner has not been built.
 
 ```sh
 curl -s $U/v1/models
@@ -205,9 +205,28 @@ print(client.audio.transcriptions.create(model="whisper:tiny", file=open("speech
 
 ### `POST /v1/chat/completions`
 
-Chat runs through `melstride-polish`: the polish backend from `config.toml`
-(Ollama, LM Studio or OpenAI). Registry GGUF models (`llama3.2:1b`, ...)
-return `501` until the Phase 4 ggml runner. Message `content` may be a string
+Use `melstride-polish` for the configured polish backend or name a downloaded
+GGUF chat model explicitly. Local GGUF inference requires the optional CPU
+runner. Build from the repository root with CMake, C++, Clang and libclang.
+
+```sh
+cargo build --locked --release --workspace --features melstride-runner-llama/llama-cpp
+"$bin/melstride" pull qwen2.5:0.5b
+"$bin/melstride" serve
+```
+
+Use the `bin` variable from the [quick start](../README.md#quick-start).
+Keep the llama runner beside the server. In a second terminal try
+
+```sh
+curl --fail-with-body http://127.0.0.1:7342/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model": "qwen2.5:0.5b", "max_tokens": 32,
+    "messages": [{"role":"user","content":"What is the capital of France?"}]
+  }'
+```
+
+Message `content` may be a string
 or an array of `{"type":"text","text":...}` parts; roles `system`,
 `developer`, `user`, `assistant`.
 

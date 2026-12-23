@@ -1,5 +1,6 @@
 //! Daemon startup: profiles, providers, listeners, graceful shutdown.
 
+#[cfg(unix)]
 use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -17,17 +18,19 @@ use melstride_polish::{PolishBackendKind, PolishChat, PolishContext};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::runner::{RunnerSpawnOptions, RunnerTranscriber};
-use crate::scheduler::{Loader, Priority, Scheduler, parse_keep_alive};
+use crate::runner::{RunnerChat, RunnerSpawnOptions, RunnerTranscriber};
+use crate::scheduler::{LoadedProvider, Loader, Priority, Scheduler, parse_keep_alive};
 use crate::security::Security;
 use crate::{AppState, POLISH_MODEL, Profile, router};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Loads local transcription models, dispatching on the manifest `runtime`
-/// field (`transcribe.cpp` via `melstride-runner-transcribe` subprocess for both
-/// Parakeet GGUF and Whisper `.bin` models; other runtimes fail explicitly).
+/// Loads local models onto the shared [`Scheduler`], dispatching on the manifest
+/// `runtime` field (`transcribe.cpp` via `melstride-runner-transcribe`, `llama.cpp`
+/// via `melstride-runner-llama`; legacy `whisper.cpp` fails explicitly).
 pub fn model_loader(language: Option<String>, runner_opts: RunnerSpawnOptions) -> Loader {
+    let transcribe_opts = runner_opts.clone();
+    let chat_opts = runner_opts;
     Arc::new(move |info: &ModelInfo, path: &Path| match info.runtime {
         ModelRuntime::TranscribeCpp => {
             // The scheduler runs `Loader` on Tokio's blocking pool, so we drive
@@ -37,19 +40,78 @@ pub fn model_loader(language: Option<String>, runner_opts: RunnerSpawnOptions) -
                 info,
                 path,
                 language.clone(),
-                &runner_opts,
+                &transcribe_opts,
             ))?;
-            Ok(Arc::new(runner) as Arc<dyn Transcribe>)
+            Ok(LoadedProvider::transcribe(runner))
+        }
+        ModelRuntime::LlamaCpp => {
+            let runner = tokio::runtime::Handle::current()
+                .block_on(RunnerChat::spawn(info, path, &chat_opts))?;
+            Ok(LoadedProvider::chat(runner))
         }
         ModelRuntime::WhisperCpp => Err(melstride_core::MelstrideError::Model(format!(
             "'{}' declares legacy runtime {} (not supported by melstride; use transcribe.cpp)",
             info.reference, info.runtime
         ))),
-        ModelRuntime::LlamaCpp => Err(melstride_core::MelstrideError::Model(format!(
-            "'{}' uses runtime {} (not built yet)",
-            info.reference, info.runtime
-        ))),
     })
+}
+
+fn cpu_threads(hw: &HardwareProfile, manual: u32, available: u32) -> (u32, Option<u32>) {
+    if manual > 0 {
+        return (manual, None);
+    }
+    let physical = if hw.physical_cores > 0 {
+        hw.physical_cores
+    } else {
+        hw.cpu_cores / 2
+    };
+    let threads = physical.min(available).max(1);
+    // docs/VALIDATION.md measures this hybrid topology. Avoid applying the
+    // Whisper Tiny result to different processors or larger models.
+    let tiny =
+        (hw.p_cores == Some(2) && hw.e_cores == Some(8) && hw.cpu_cores == 12 && threads > 6)
+            .then_some(6);
+    (threads, tiny)
+}
+
+// Probe once before serving. A default build ships a placeholder binary.
+// Bound startup even if a configured runner is stale or broken.
+fn has_local_chat(dir: Option<&Path>) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(bin) = crate::runner_process::runner_binary_path(dir, crate::runner::LLAMA_RUNNER_BIN)
+    else {
+        return false;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
+        .arg("--probe-chat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in std::env::vars_os() {
+        if k.to_str()
+            .is_some_and(|key| crate::runner_process::allowed_env_key(key, &[]))
+        {
+            cmd.env(k, v);
+        }
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Build [`RunnerSpawnOptions`] from `[daemon]` config and detected hardware.
@@ -58,19 +120,9 @@ pub fn runner_spawn_options(
     hw: &HardwareProfile,
 ) -> Result<RunnerSpawnOptions, String> {
     let dc = &config.daemon;
-    // ponytail: hybrid CPUs (e.g. 2 P-cores + 8 E-cores) may do better with
-    // fewer threads; the T1 thread-sweep benchmark decides whether this auto
-    // rule should change.
-    let auto_threads = if hw.physical_cores > 0 {
-        hw.physical_cores
-    } else {
-        (hw.cpu_cores / 2).max(1)
-    };
-    let threads = if dc.runner_threads > 0 {
-        dc.runner_threads
-    } else {
-        auto_threads
-    };
+    let available =
+        std::thread::available_parallelism().map_or(hw.cpu_cores.max(1), |n| n.get() as u32);
+    let (threads, tiny_threads) = cpu_threads(hw, dc.runner_threads, available);
     let backend = parse_runner_backend(&dc.runner_backend)?;
     let runner_dir = {
         let d = dc.runner_dir.trim();
@@ -79,6 +131,7 @@ pub fn runner_spawn_options(
     Ok(RunnerSpawnOptions {
         runner_dir,
         threads,
+        tiny_threads,
         backend,
         ..Default::default()
     })
@@ -119,6 +172,9 @@ pub fn build_state(
         l => Some(l.to_string()),
     };
     let runner_opts = runner_spawn_options(config, &hw)?;
+    let local_chat_available = dc.routing.chat != RoutePolicy::Cloud
+        && runner_opts.backend != "vulkan"
+        && has_local_chat(runner_opts.runner_dir.as_deref());
     let scheduler = Scheduler::new(
         model_loader(language, runner_opts),
         Arc::new(HardwareProfiler::available_ram_mb),
@@ -179,6 +235,7 @@ pub fn build_state(
         hw,
         scheduler,
         routing: dc.routing.clone(),
+        local_chat_available,
         preferred_asr: config.asr.model.clone(),
         cloud_asr,
         chat,
@@ -329,6 +386,27 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn topology_limits_only_automatic_tiny_threads() {
+        let mut hw = super::HardwareProfile {
+            physical_cores: 10,
+            cpu_cores: 12,
+            p_cores: Some(2),
+            e_cores: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(super::cpu_threads(&hw, 0, 12), (10, Some(6)));
+        assert_eq!(super::cpu_threads(&hw, 9, 12), (9, None));
+        assert_eq!(super::cpu_threads(&hw, 0, 3), (3, None));
+        hw.p_cores = None;
+        assert_eq!(super::cpu_threads(&hw, 0, 12), (10, None));
+    }
+    #[test]
+    fn unavailable_chat_runner_is_not_advertised() {
+        assert!(!super::has_local_chat(Some(std::path::Path::new(
+            "/missing-melstride-dir"
+        ))));
+    }
     use super::*;
 
     #[test]
@@ -340,9 +418,19 @@ mod tests {
         assert!(parse_runner_backend("").is_err());
     }
 
-    #[test]
-    fn model_loader_rejects_unsupported_runtimes_explicitly() {
-        let loader = model_loader(None, RunnerSpawnOptions::default());
+    #[tokio::test]
+    async fn model_loader_rejects_legacy_whisper_and_dispatches_llama_runner() {
+        let empty_dir =
+            std::env::temp_dir().join(format!("melstride-loader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let loader = model_loader(
+            None,
+            RunnerSpawnOptions {
+                runner_dir: Some(empty_dir.clone()),
+                ..Default::default()
+            },
+        );
         let reg = ModelRegistry::with_default_models();
 
         let mut legacy = reg.resolve("whisper:tiny").unwrap().clone();
@@ -354,13 +442,15 @@ mod tests {
         assert!(msg.contains("whisper.cpp"), "{msg}");
         assert!(msg.contains("transcribe.cpp"), "{msg}");
 
-        let chat = reg.resolve("llama3.2:1b").unwrap();
-        let err = loader(chat, Path::new("/dev/null"))
+        let chat = reg.resolve("llama3.2:1b").unwrap().clone();
+        let err = tokio::task::spawn_blocking(move || loader(&chat, Path::new("/dev/null")))
+            .await
+            .unwrap()
             .err()
-            .expect("llama.cpp runtime should be rejected");
+            .expect("missing melstride-runner-llama binary in empty dir should fail");
+        let _ = std::fs::remove_dir_all(&empty_dir);
         let msg = err.to_string();
-        assert!(msg.contains("llama.cpp"), "{msg}");
-        assert!(msg.contains("not built yet"), "{msg}");
+        assert!(msg.contains("melstride-runner-llama"), "{msg}");
     }
 }
 

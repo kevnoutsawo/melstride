@@ -2,9 +2,20 @@ name: Melstride checks
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  checks:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v6
         with:
@@ -12,7 +23,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - run: cmake --version
       - run: cargo fmt --all -- --check
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check optional llama.cpp runner
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --workspace --features melstride-runner-llama/llama-cpp
+          cargo test --locked --workspace --features melstride-runner-llama/llama-cpp
+          cargo clippy --locked --workspace --all-targets --features melstride-runner-llama/llama-cpp -- -D warnings

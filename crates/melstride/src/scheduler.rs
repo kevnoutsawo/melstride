@@ -20,14 +20,75 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use melstride_core::MelstrideError;
-use melstride_core::capability::Transcribe;
+use melstride_core::capability::{Chat, Provider, ProviderDescriptor, Transcribe};
 use melstride_core::runner::RunnerInfo;
 use melstride_models::ModelInfo;
 use tokio::sync::Notify;
 
+/// Resident local capability provider managed by [`Scheduler`].
+pub enum LoadedProvider {
+    Transcribe(Arc<dyn Transcribe>),
+    Chat(Arc<dyn Chat>),
+}
+
+impl LoadedProvider {
+    pub fn transcribe(provider: impl Transcribe + 'static) -> Arc<Self> {
+        Arc::new(Self::Transcribe(Arc::new(provider)))
+    }
+
+    pub fn from_transcribe(provider: Arc<dyn Transcribe>) -> Arc<Self> {
+        Arc::new(Self::Transcribe(provider))
+    }
+
+    pub fn chat(provider: impl Chat + 'static) -> Arc<Self> {
+        Arc::new(Self::Chat(Arc::new(provider)))
+    }
+
+    pub fn from_chat(provider: Arc<dyn Chat>) -> Arc<Self> {
+        Arc::new(Self::Chat(provider))
+    }
+
+    pub fn as_transcribe(&self) -> Option<&dyn Transcribe> {
+        match self {
+            Self::Transcribe(p) => Some(&**p),
+            Self::Chat(_) => None,
+        }
+    }
+
+    pub fn as_chat(&self) -> Option<&dyn Chat> {
+        match self {
+            Self::Chat(p) => Some(&**p),
+            Self::Transcribe(_) => None,
+        }
+    }
+}
+
+impl Provider for LoadedProvider {
+    fn descriptor(&self) -> &ProviderDescriptor {
+        match self {
+            Self::Transcribe(p) => p.descriptor(),
+            Self::Chat(p) => p.descriptor(),
+        }
+    }
+
+    fn healthy(&self) -> bool {
+        match self {
+            Self::Transcribe(p) => p.healthy(),
+            Self::Chat(p) => p.healthy(),
+        }
+    }
+
+    fn runner_info(&self) -> Option<RunnerInfo> {
+        match self {
+            Self::Transcribe(p) => p.runner_info(),
+            Self::Chat(p) => p.runner_info(),
+        }
+    }
+}
+
 /// Builds a provider from a model file (blocking; runs on the blocking pool).
 pub type Loader =
-    Arc<dyn Fn(&ModelInfo, &Path) -> Result<Arc<dyn Transcribe>, MelstrideError> + Send + Sync>;
+    Arc<dyn Fn(&ModelInfo, &Path) -> Result<Arc<LoadedProvider>, MelstrideError> + Send + Sync>;
 
 /// Currently available RAM in MB.
 pub type MemProbe = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -108,7 +169,7 @@ fn estimate_mb(info: &ModelInfo) -> u64 {
 
 struct Entry {
     info: ModelInfo,
-    provider: Arc<dyn Transcribe>,
+    provider: Arc<LoadedProvider>,
     ram_mb: u64,
     vram_mb: u64,
     keep_alive: KeepAlive,
@@ -154,7 +215,7 @@ pub struct Scheduler {
 
 /// Holds a model resident while a request uses it.
 pub struct Lease {
-    pub provider: Arc<dyn Transcribe>,
+    pub provider: Arc<LoadedProvider>,
     pub loaded_now: bool,
     key: String,
     sched: Arc<Scheduler>,
@@ -560,7 +621,7 @@ mod tests {
         let loader: Loader = Arc::new(move |info, _| {
             let mb = estimate_mb(info);
             pool.fetch_sub(mb, Ordering::SeqCst);
-            Ok(Arc::new(Fake {
+            Ok(LoadedProvider::transcribe(Fake {
                 d: ProviderDescriptor {
                     id: info.reference.clone(),
                     capabilities: vec![Capability::Transcribe],
@@ -756,7 +817,7 @@ mod tests {
             let pid = pid_ctr.fetch_add(1, Ordering::SeqCst);
             let h = Arc::new(AtomicBool::new(true));
             flags.lock().unwrap().push(h.clone());
-            Ok(Arc::new(RunnerFake {
+            Ok(LoadedProvider::transcribe(RunnerFake {
                 d: ProviderDescriptor {
                     id: info.reference.clone(),
                     capabilities: vec![Capability::Transcribe],
@@ -822,7 +883,7 @@ mod tests {
             } else {
                 (50, 0) // 50 MB < 404 MB estimate (floor applies)
             };
-            Ok(Arc::new(RunnerFake {
+            Ok(LoadedProvider::transcribe(RunnerFake {
                 d: ProviderDescriptor {
                     id: info.reference.clone(),
                     capabilities: vec![Capability::Transcribe],
@@ -862,7 +923,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
 
         let loader: Loader = Arc::new(|info, _| {
-            Ok(Arc::new(RunnerFake {
+            Ok(LoadedProvider::transcribe(RunnerFake {
                 d: ProviderDescriptor {
                     id: info.reference.clone(),
                     capabilities: vec![Capability::Transcribe],
@@ -959,7 +1020,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let created: Arc<Mutex<Vec<Weak<dyn Transcribe>>>> = Arc::new(Mutex::new(Vec::new()));
+        let created: Arc<Mutex<Vec<Weak<LoadedProvider>>>> = Arc::new(Mutex::new(Vec::new()));
         let calls_l = calls.clone();
         let created_l = created.clone();
         let free = Arc::new(AtomicU64::new(2048));
@@ -968,7 +1029,7 @@ mod tests {
         let loader: Loader = Arc::new(move |info, _| {
             calls_l.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(300));
-            let p: Arc<dyn Transcribe> = Arc::new(Fake {
+            let p = LoadedProvider::transcribe(Fake {
                 d: ProviderDescriptor {
                     id: info.reference.clone(),
                     capabilities: vec![Capability::Transcribe],
@@ -1023,5 +1084,99 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert!(!res[0].in_use);
         assert!(res[0].expires_at.is_some());
+    }
+
+    struct ChatFake {
+        d: ProviderDescriptor,
+        mb: u64,
+        free: Arc<AtomicU64>,
+    }
+    impl Drop for ChatFake {
+        fn drop(&mut self) {
+            self.free.fetch_add(self.mb, Ordering::SeqCst);
+        }
+    }
+    impl Provider for ChatFake {
+        fn descriptor(&self) -> &ProviderDescriptor {
+            &self.d
+        }
+    }
+    impl Chat for ChatFake {
+        fn chat(
+            &self,
+            _: Vec<melstride_core::capability::ChatMessage>,
+        ) -> melstride_core::capability::ResultStream<String> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_pool_manages_transcribe_and_chat_with_dictation_protection() {
+        let free = Arc::new(AtomicU64::new(1000));
+        let pool = free.clone();
+        let loader: Loader = Arc::new(move |info, _| {
+            let mb = estimate_mb(info);
+            pool.fetch_sub(mb, Ordering::SeqCst);
+            if info.kind == melstride_models::ModelKind::Polish {
+                Ok(LoadedProvider::chat(ChatFake {
+                    d: ProviderDescriptor {
+                        id: info.reference.clone(),
+                        capabilities: vec![Capability::Chat],
+                        streaming: true,
+                        local: true,
+                        cost_hint: CostHint::Free,
+                    },
+                    mb,
+                    free: pool.clone(),
+                }))
+            } else {
+                Ok(LoadedProvider::transcribe(Fake {
+                    d: ProviderDescriptor {
+                        id: info.reference.clone(),
+                        capabilities: vec![Capability::Transcribe],
+                        streaming: false,
+                        local: true,
+                        cost_hint: CostHint::Free,
+                    },
+                    mb,
+                    free: pool.clone(),
+                }))
+            }
+        });
+        let probe_pool = free.clone();
+        let s = Scheduler::new(
+            loader,
+            Arc::new(move || probe_pool.load(Ordering::SeqCst)),
+            0,
+            None,
+            1,
+        );
+
+        let asr = model("asr", 604);
+        let mut chat = model("chat", 604);
+        chat.kind = melstride_models::ModelKind::Polish;
+
+        // API chat model loaded first -> can be LRU-evicted by dictation ASR.
+        let chat_lease = s
+            .acquire(&chat, PathBuf::new(), None, Priority::Api)
+            .await
+            .unwrap();
+        assert!(chat_lease.provider.as_chat().is_some());
+        assert!(chat_lease.provider.as_transcribe().is_none());
+        drop(chat_lease);
+        assert_eq!(names(&s), ["chat:t"]);
+
+        let asr_lease = s
+            .acquire(&asr, PathBuf::new(), None, Priority::Dictation)
+            .await
+            .unwrap();
+        assert!(asr_lease.provider.as_transcribe().is_some());
+        drop(asr_lease);
+        assert_eq!(names(&s), ["asr:t"]);
+
+        // Dictation-pinned ASR model cannot be evicted by an API chat load.
+        let err = use_once(&s, &chat, Priority::Api).await.unwrap_err();
+        assert!(matches!(err, SchedError::InsufficientMemory { .. }));
+        assert_eq!(names(&s), ["asr:t"]);
     }
 }

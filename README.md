@@ -101,6 +101,10 @@ requires an explicit bind and `MELSTRIDE_API_KEY`. Use TLS termination before
 network access. See the [API reference](docs/API.md) for supported request
 fields, model management, error responses and routing.
 
+## Local chat
+
+The optional [llama.cpp runner](docs/API.md#post-v1chatcompletions) serves downloaded GGUF models through the chat completions API, including streamed responses.
+
 ## Development
 
 ```sh

@@ -17,8 +17,11 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
   Compare with the [pre-split baselines](BASELINES.md). Report warm p50/p95,
   IPC, engine overhead, resident memory, and accuracy by model and hardware.
   Warm p50 budgets are 1 ms IPC and 5 ms total non-model work on T1.
-- [ ] Phase 4 slice 3. Add a llama.cpp chat adapter on the same supervisor.
-  Keep unsupported chat weights explicit until the runner and tests exist.
+- [x] Phase 4 slice 3. Optional llama.cpp CPU runner on the shared supervisor.
+  Verified Qwen2.5 0.5B via plain and streamed chat completions on Linux.
+- [ ] Validate runner availability before advertising downloaded chat models,
+  repeat under contention, and verify cancellation and shutdown races.
+- [ ] Validate Windows and macOS builds and runner pipe isolation.
 - [ ] Follow with ONNX and cloud runners. Benchmark before changing defaults.
 
 ## Release sequence

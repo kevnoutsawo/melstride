@@ -1067,6 +1067,19 @@ fn main() -> ExitCode {
                         st.queue.push_back(Job { id, language, pcm });
                         cvar.notify_one();
                     }
+                    RunnerRequest::Chat { id, .. } => {
+                        send_response(
+                            &stdout,
+                            &RunnerResponse::Err {
+                                id,
+                                error: RunnerError {
+                                    kind: RunnerErrorKind::InvalidInput,
+                                    message: "chat is not supported by melstride-runner-transcribe"
+                                        .into(),
+                                },
+                            },
+                        );
+                    }
                     RunnerRequest::Cancel { id } => {
                         let removed = {
                             let (lock, _) = &*shared;

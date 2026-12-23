@@ -1,0 +1,26 @@
+[package]
+name = "melstride-runner-llama"
+description = "Subprocess GGUF chat runner powered by llama.cpp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+llama-cpp = ["dep:llama-cpp-2"]
+
+[dependencies]
+melstride-core = { workspace = true }
+llama-cpp-2 = { version = "0.1", optional = true }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde = { workspace = true }

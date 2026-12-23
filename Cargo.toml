@@ -7,6 +7,7 @@ members = [
     "crates/melstride-polish",
     "crates/melstride-models",
     "crates/melstride",
+    "crates/melstride-runner-llama",
     "crates/melstride-runner-transcribe",
 ]
 

@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use melstride::runner::{RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN};
+use melstride::runner::{
+    LLAMA_RUNNER_BIN, RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN,
+};
 use melstride::scheduler::Scheduler;
 use melstride::security::Security;
 use melstride::serve::model_loader;
@@ -266,6 +268,7 @@ async fn whisper_transcribes_speech_via_api_with_runner_metadata() {
             1,
         ),
         routing: RoutingConfig::default(),
+        local_chat_available: true,
         preferred_asr: "whisper:tiny".into(),
         cloud_asr: None,
         chat: None,
@@ -409,4 +412,177 @@ async fn whisper_transcribes_speech_via_api_with_runner_metadata() {
     );
 
     state.scheduler.unload("whisper:tiny");
+}
+
+#[tokio::test]
+#[ignore = "pulls/uses real qwen2.5:0.5b (~491 MB) with melstride-runner-llama built with --features llama-cpp"]
+async fn gguf_chat_completions_plain_and_sse_via_api() {
+    let model_ref =
+        std::env::var("MELSTRIDE_TEST_CHAT_MODEL").unwrap_or_else(|_| "qwen2.5:0.5b".to_string());
+    let registry = ModelRegistry::with_default_models();
+    let info = registry
+        .resolve(&model_ref)
+        .expect("resolve test chat model")
+        .clone();
+    let dm = DownloadManager::with_default_dir().expect("default model dir");
+    if !dm.is_downloaded(&info) {
+        dm.download(&info, None).expect("pull test chat model");
+    }
+
+    let melstride_exe = PathBuf::from(env!("CARGO_BIN_EXE_melstride"));
+    let bin_dir = melstride_exe
+        .parent()
+        .expect("melstride binary has parent directory")
+        .to_path_buf();
+    let llama_bin = bin_dir.join(format!(
+        "{LLAMA_RUNNER_BIN}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(
+        llama_bin.is_file(),
+        "expected llama runner binary at {} — build with \
+         `cargo build --release -p melstride -p melstride-runner-llama --features melstride-runner-llama/llama-cpp`",
+        llama_bin.display()
+    );
+
+    let hw = HardwareProfiler::detect();
+    let threads = if hw.physical_cores > 0 {
+        hw.physical_cores
+    } else {
+        (hw.cpu_cores / 2).max(1)
+    };
+    let opts = RunnerSpawnOptions {
+        runner_dir: Some(bin_dir),
+        threads,
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+
+    let state = Arc::new(AppState {
+        profile: Profile::Desktop,
+        registry,
+        downloads: dm,
+        hw,
+        scheduler: Scheduler::new(
+            model_loader(None, opts),
+            Arc::new(HardwareProfiler::available_ram_mb),
+            0,
+            None,
+            1,
+        ),
+        routing: RoutingConfig::default(),
+        local_chat_available: true,
+        preferred_asr: "whisper:tiny".into(),
+        cloud_asr: None,
+        chat: None,
+        pulls: Default::default(),
+        max_upload_bytes: 25 * 1024 * 1024,
+        security: Security::new(&[], &[]),
+    });
+    let app = router(state.clone());
+
+    // 1. Non-streaming greedy completion.
+    let req_body = serde_json::json!({
+        "model": info.reference,
+        "temperature": 0.0,
+        "max_tokens": 24,
+        "messages": [
+            {"role": "system", "content": "Reply with one short sentence."},
+            {"role": "user", "content": "What is 2 + 2?"}
+        ]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::HOST, "127.0.0.1:7342")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    println!("GGUF chat completion ({}): {v}", info.reference);
+    let reply = v["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(!reply.trim().is_empty(), "empty reply: {v}");
+    assert!(
+        reply.contains('4') || reply.to_lowercase().contains("four"),
+        "expected '4' or 'four' in reply: {reply:?}"
+    );
+
+    // 2. Verify /api/ps PID and metadata.
+    let ps_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/ps")
+                .header(header::HOST, "127.0.0.1:7342")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ps_bytes = to_bytes(ps_resp.into_body(), usize::MAX).await.unwrap();
+    let ps: Value = serde_json::from_slice(&ps_bytes).unwrap();
+    println!("GGUF chat /api/ps: {ps}");
+    let pid = ps["models"][0]["pid"].as_u64().unwrap();
+    assert!(pid > 0);
+    assert_eq!(ps["models"][0]["details"]["capability"], "chat");
+
+    // 3. SSE streaming completion reuses the same runner PID.
+    let stream_body = serde_json::json!({
+        "model": info.reference,
+        "stream": true,
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "Say hello."}]
+    });
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::HOST, "127.0.0.1:7342")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(stream_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_bytes = to_bytes(sse_resp.into_body(), usize::MAX).await.unwrap();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    let events: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.last(), Some(&"[DONE]"));
+    let mut streamed = String::new();
+    for ev in &events[..events.len() - 1] {
+        let chunk: Value = serde_json::from_str(ev).unwrap();
+        if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+            streamed.push_str(piece);
+        }
+    }
+    println!("GGUF chat SSE streamed reply: {streamed:?}");
+    assert!(!streamed.trim().is_empty());
+
+    let ps_resp2 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/ps")
+                .header(header::HOST, "127.0.0.1:7342")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ps2: Value =
+        serde_json::from_slice(&to_bytes(ps_resp2.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(ps2["models"][0]["pid"].as_u64().unwrap(), pid);
+
+    state.scheduler.unload(&info.reference);
 }

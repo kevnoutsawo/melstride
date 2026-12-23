@@ -154,12 +154,12 @@ pub fn document() -> Value {
             } },
             "/v1/chat/completions": { "post": {
                 "summary": "Chat completion (OpenAI-compatible; `stream` uses SSE)",
-                "description": "Phase 3 serves the dictation polish backend as model `melstride-polish`; GGUF chat models return 501 until the ggml runner (Phase 4).",
+                "description": "Choose melstride-polish or a downloaded GGUF model with the optional llama.cpp runner.",
                 "parameters": [priority],
                 "requestBody": { "required": true, "content": { "application/json": { "schema": {
                     "type": "object",
                     "properties": {
-                        "model": { "type": "string", "examples": ["melstride-polish"] },
+                        "model": { "type": "string", "examples": ["melstride-polish", "qwen2.5:0.5b"] },
                         "messages": { "type": "array", "items": { "type": "object", "properties": {
                             "role": { "enum": ["system", "developer", "user", "assistant"] },
                             "content": { "type": ["string", "array"] }
@@ -175,7 +175,7 @@ pub fn document() -> Value {
                             "text/event-stream": { "schema": { "type": "string" } }
                         } },
                     "403": { "description": "Routing policy forbids the provider" },
-                    "501": { "description": "Model needs a Phase 4 runner" },
+                    "501": { "description": "Unsupported model runtime" },
                     "503": { "description": "No chat provider configured" }
                 }
             } },

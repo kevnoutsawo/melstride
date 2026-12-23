@@ -5,8 +5,7 @@
 //! Ollama-style model API (`/api/pull`, `/api/ps`, `/api/delete`). Local
 //! transcription models (Parakeet GGUF and Whisper `.bin`) run through the
 //! `melstride-runner-transcribe` subprocess supervised by [`runner_process::RunnerProcess`];
-//! chat currently serves the configured polish backend (`melstride-polish`) until
-//! the `llama.cpp` runner lands.
+//! chat uses the optional llama.cpp runner or the configured polish backend.
 
 mod local;
 pub use local::LocalTranscriber;
@@ -56,6 +55,7 @@ pub struct AppState {
     pub routing: RoutingConfig,
     /// Transcription model tried first for default requests (`asr.model`).
     pub preferred_asr: String,
+    pub local_chat_available: bool,
     /// Remote transcription, present only when routing may use the cloud.
     pub cloud_asr: Option<Arc<dyn Transcribe>>,
     /// Chat provider served as [`POLISH_MODEL`].

@@ -25,7 +25,7 @@ use melstride_core::runner::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// Bytes of runner stderr retained for crash diagnostics (D3).
 const STDERR_TAIL_MAX: usize = 4096;
@@ -78,6 +78,17 @@ pub enum ProcessReply {
     Err(RunnerError),
 }
 
+/// Decoded item from a streaming runner request ([`RunnerProcess::request_stream`]).
+#[derive(Debug)]
+pub enum ProcessStreamEvent {
+    /// Intermediate streaming frame (`ok: true, done: false`) carrying raw JSON bytes.
+    Delta(Vec<u8>),
+    /// Terminal completion frame (`ok: true, done: true`) carrying raw JSON bytes.
+    Done(Vec<u8>),
+    /// Terminal structured runner error (`ok: false`).
+    Err(RunnerError),
+}
+
 /// Resolve a runner binary next to `melstride`'s own executable, or inside
 /// `runner_dir` when set. Never consults `PATH` (D6).
 pub fn runner_binary_path(
@@ -109,6 +120,13 @@ pub fn runner_binary_path(
 
 /// Environment variables forwarded into a runner subprocess (D6).
 pub(crate) fn allowed_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
+    #[cfg(windows)]
+    if ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
     matches!(key, "PATH" | "HOME" | "LANG")
         || key.starts_with("XDG_")
         || extra_prefixes.iter().any(|p| key.starts_with(p))
@@ -293,46 +311,87 @@ fn spawn_stderr_task(
 
 // ── Generic response envelope routing ────────────────────────────────
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct ResponseEnvelope {
     id: u64,
     ok: bool,
+    #[serde(default = "default_true")]
+    done: bool,
     #[serde(default)]
     error: Option<RunnerError>,
 }
 
+type StreamCleanup = (Vec<Vec<u8>>, Result<ProcessStreamEvent, MelstrideError>);
+
 enum ProcessResponse {
-    Ok { id: u64, payload: Vec<u8> },
+    Ok { payload: Vec<u8> },
+    Err { error: RunnerError },
+}
+
+enum ProcessFrame {
+    Delta { id: u64, payload: Vec<u8> },
+    Done { id: u64, payload: Vec<u8> },
     Err { id: u64, error: RunnerError },
 }
 
-impl ProcessResponse {
+impl ProcessFrame {
     fn id(&self) -> u64 {
         match self {
-            ProcessResponse::Ok { id, .. } | ProcessResponse::Err { id, .. } => *id,
+            ProcessFrame::Delta { id, .. }
+            | ProcessFrame::Done { id, .. }
+            | ProcessFrame::Err { id, .. } => *id,
         }
     }
 }
 
-fn decode_response_frame(payload: Vec<u8>) -> Result<ProcessResponse, String> {
+fn decode_response_frame(payload: Vec<u8>) -> Result<ProcessFrame, String> {
     let env: ResponseEnvelope =
         serde_json::from_slice(&payload).map_err(|e| format!("invalid JSON response: {e}"))?;
     if env.ok {
-        Ok(ProcessResponse::Ok {
-            id: env.id,
-            payload,
-        })
+        if env.done {
+            Ok(ProcessFrame::Done {
+                id: env.id,
+                payload,
+            })
+        } else {
+            Ok(ProcessFrame::Delta {
+                id: env.id,
+                payload,
+            })
+        }
     } else {
         let error = env
             .error
             .ok_or_else(|| "invalid JSON response: missing field `error`".to_string())?;
-        Ok(ProcessResponse::Err { id: env.id, error })
+        Ok(ProcessFrame::Err { id: env.id, error })
     }
 }
 
 // ── Pending map, cancellation, and reaping ───────────────────────────
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<ProcessResponse, MelstrideError>>>;
+enum PendingSender {
+    Unary(oneshot::Sender<Result<ProcessResponse, MelstrideError>>),
+    Stream(mpsc::UnboundedSender<Result<ProcessFrame, MelstrideError>>),
+}
+
+impl PendingSender {
+    fn send_crash(self, err: MelstrideError) {
+        match self {
+            PendingSender::Unary(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            PendingSender::Stream(tx) => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    }
+}
+
+type PendingMap = HashMap<u64, PendingSender>;
 
 // Registration and teardown share this lock. Teardown sets alive=false before
 // draining, so a request is either rejected or included in that drain.
@@ -340,13 +399,13 @@ fn register_pending(
     pending: &Mutex<PendingMap>,
     alive: &AtomicBool,
     id: u64,
-    tx: oneshot::Sender<Result<ProcessResponse, MelstrideError>>,
+    sender: PendingSender,
 ) -> bool {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if !alive.load(Ordering::Acquire) {
         return false;
     }
-    pending.insert(id, tx);
+    pending.insert(id, sender);
     true
 }
 
@@ -552,8 +611,8 @@ impl ProcessInner {
             .unwrap_or_else(|e| e.into_inner())
             .drain()
             .collect();
-        for (_, tx) in drained {
-            let _ = tx.send(Err(MelstrideError::RunnerCrashed(reason.clone())));
+        for (_, sender) in drained {
+            sender.send_crash(MelstrideError::RunnerCrashed(reason.clone()));
         }
         if let Some(child) = child_to_reap {
             reap_killed_child(child).await;
@@ -653,7 +712,7 @@ impl ProcessInner {
         let json = build_json(id)
             .map_err(|e| MelstrideError::InvalidInput(format!("failed to encode request: {e}")))?;
         let (tx, mut rx) = oneshot::channel();
-        if !register_pending(&self.pending, &self.alive, id, tx) {
+        if !register_pending(&self.pending, &self.alive, id, PendingSender::Unary(tx)) {
             return Err(MelstrideError::RunnerCrashed(self.crash_message()));
         }
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -740,6 +799,289 @@ impl ProcessInner {
                 }
             }
         }
+    }
+
+    fn finish_stream_terminal(
+        &self,
+        frame: Option<Result<ProcessFrame, MelstrideError>>,
+        timeout_msg: &str,
+    ) -> Result<ProcessStreamEvent, MelstrideError> {
+        match frame {
+            Some(Ok(ProcessFrame::Done { payload, .. })) => Ok(ProcessStreamEvent::Done(payload)),
+            Some(Ok(ProcessFrame::Err { error, .. }))
+                if error.kind == RunnerErrorKind::Cancelled =>
+            {
+                Err(MelstrideError::RunnerTimeout(timeout_msg.to_string()))
+            }
+            Some(Ok(ProcessFrame::Err { error, .. })) => Ok(ProcessStreamEvent::Err(error)),
+            Some(Ok(ProcessFrame::Delta { .. })) => {
+                Err(MelstrideError::RunnerTimeout(timeout_msg.to_string()))
+            }
+            Some(Err(crash)) => Err(crash),
+            None => Err(MelstrideError::RunnerCrashed(self.crash_message())),
+        }
+    }
+
+    fn spawn_stream_deadline_cleanup(
+        self: &Arc<Self>,
+        id: u64,
+        mut rx: mpsc::UnboundedReceiver<Result<ProcessFrame, MelstrideError>>,
+        deadline: Duration,
+    ) -> tokio::task::JoinHandle<StreamCleanup> {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let msg = format!(
+                "runner timed out after {:.1}s on '{}'",
+                deadline.as_secs_f64(),
+                inner.label
+            );
+            let cancel_sent = tokio::time::timeout(SHUTDOWN_GRACE, async {
+                let mut stdin_guard = inner.stdin.lock().await;
+                if let Some(w) = stdin_guard.as_mut() {
+                    write_json_async(w, &RunnerRequest::Cancel { id })
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            let mut deltas = Vec::new();
+            if cancel_sent {
+                let grace_deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+                while let Ok(item) = tokio::time::timeout_at(grace_deadline, rx.recv()).await {
+                    match item {
+                        Some(Ok(ProcessFrame::Delta { payload, .. })) => deltas.push(payload),
+                        terminal => {
+                            let res = inner.finish_stream_terminal(terminal, &msg);
+                            if res.is_err() {
+                                deltas.clear();
+                            }
+                            return (deltas, res);
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(ProcessFrame::Delta { payload, .. })) => deltas.push(payload),
+                        Ok(terminal) => {
+                            let res = inner.finish_stream_terminal(Some(terminal), &msg);
+                            if res.is_err() {
+                                deltas.clear();
+                            }
+                            return (deltas, res);
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            return (
+                                Vec::new(),
+                                Err(MelstrideError::RunnerCrashed(inner.crash_message())),
+                            );
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                    }
+                }
+            }
+
+            inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(ProcessFrame::Delta { payload, .. })) => deltas.push(payload),
+                    Ok(terminal) => {
+                        let res = inner.finish_stream_terminal(Some(terminal), &msg);
+                        if res.is_err() {
+                            deltas.clear();
+                        }
+                        return (deltas, res);
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            inner.kill_runner(msg.clone()).await;
+            (Vec::new(), Err(MelstrideError::RunnerTimeout(msg)))
+        })
+    }
+
+    fn request_stream<F>(
+        self: Arc<Self>,
+        build_json: F,
+        binary: Option<RequestBinary>,
+        step_deadline: Duration,
+    ) -> mpsc::Receiver<Result<ProcessStreamEvent, MelstrideError>>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
+    {
+        let (out_tx, out_rx) = mpsc::channel(32);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let json = match build_json(id) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = out_tx.try_send(Err(MelstrideError::InvalidInput(format!(
+                    "failed to encode request: {e}"
+                ))));
+                return out_rx;
+            }
+        };
+
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+        if !register_pending(
+            &self.pending,
+            &self.alive,
+            id,
+            PendingSender::Stream(frame_tx),
+        ) {
+            let _ = out_tx.try_send(Err(MelstrideError::RunnerCrashed(self.crash_message())));
+            return out_rx;
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelGuard {
+            id,
+            armed: true,
+            pending: Arc::clone(&self.pending),
+            stdin: Arc::clone(&self.stdin),
+            alive: Arc::clone(&self.alive),
+            cancelled: Arc::clone(&cancelled),
+        };
+
+        tokio::spawn(async move {
+            let write_deadline = self.deadline_base;
+            let mut guard = guard;
+            let stdin = Arc::clone(&self.stdin);
+            let write_cancelled = Arc::clone(&cancelled);
+            let write_task = tokio::spawn(async move {
+                let mut stdin_guard = stdin.lock().await;
+                if write_cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                match stdin_guard.as_mut() {
+                    Some(w) => write_request_async(w, &json, binary.as_ref()).await,
+                    None => Err(FrameError::UnexpectedEof),
+                }
+            });
+
+            let timed_write = tokio::select! {
+                biased;
+                _ = out_tx.closed() => return,
+                res = tokio::time::timeout(write_deadline, write_task) => res,
+            };
+
+            let write_result = match timed_write {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => Err(FrameError::Io(std::io::Error::other(format!(
+                    "runner write task failed: {e}"
+                )))),
+                Err(_elapsed) => {
+                    cancelled.store(true, Ordering::Release);
+                    guard.armed = false;
+                    let handle = self.spawn_stream_deadline_cleanup(id, frame_rx, write_deadline);
+                    if let Ok((deltas, terminal)) = handle.await {
+                        for d in deltas {
+                            if out_tx.send(Ok(ProcessStreamEvent::Delta(d))).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = out_tx.send(terminal).await;
+                    } else {
+                        let _ = out_tx
+                            .send(Err(MelstrideError::RunnerCrashed(
+                                "runner timeout task failed".into(),
+                            )))
+                            .await;
+                    }
+                    return;
+                }
+            };
+
+            if let Err(e) = write_result {
+                guard.armed = false;
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if self.alive.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let detail = self.crash_message();
+                let _ = out_tx
+                    .send(Err(MelstrideError::RunnerCrashed(format!(
+                        "{detail} (write: {e})"
+                    ))))
+                    .await;
+                return;
+            }
+
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = out_tx.closed() => return,
+                    res = tokio::time::timeout(step_deadline, frame_rx.recv()) => res,
+                };
+
+                match next {
+                    Ok(Some(Ok(ProcessFrame::Delta { payload, .. }))) => {
+                        if out_tx
+                            .send(Ok(ProcessStreamEvent::Delta(payload)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Some(Ok(ProcessFrame::Done { payload, .. }))) => {
+                        guard.armed = false;
+                        let _ = out_tx.send(Ok(ProcessStreamEvent::Done(payload))).await;
+                        return;
+                    }
+                    Ok(Some(Ok(ProcessFrame::Err { error, .. }))) => {
+                        guard.armed = false;
+                        let _ = out_tx.send(Ok(ProcessStreamEvent::Err(error))).await;
+                        return;
+                    }
+                    Ok(Some(Err(crash))) => {
+                        guard.armed = false;
+                        let _ = out_tx.send(Err(crash)).await;
+                        return;
+                    }
+                    Ok(None) => {
+                        guard.armed = false;
+                        let _ = out_tx
+                            .send(Err(MelstrideError::RunnerCrashed(self.crash_message())))
+                            .await;
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        guard.armed = false;
+                        let handle =
+                            self.spawn_stream_deadline_cleanup(id, frame_rx, step_deadline);
+                        if let Ok((deltas, terminal)) = handle.await {
+                            for d in deltas {
+                                if out_tx.send(Ok(ProcessStreamEvent::Delta(d))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = out_tx.send(terminal).await;
+                        } else {
+                            let _ = out_tx
+                                .send(Err(MelstrideError::RunnerCrashed(
+                                    "runner timeout task failed".into(),
+                                )))
+                                .await;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        out_rx
     }
 }
 
@@ -860,6 +1202,21 @@ impl RunnerProcess {
             .await
     }
 
+    /// Send one request frame and receive incremental `done: false` frames
+    /// followed by one terminal `done: true` or error frame. Dropping the
+    /// returned receiver cancels the in-flight request immediately.
+    pub fn request_stream<F>(
+        &self,
+        build_json: F,
+        binary: Option<RequestBinary>,
+        step_deadline: Duration,
+    ) -> mpsc::Receiver<Result<ProcessStreamEvent, MelstrideError>>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
+    {
+        Arc::clone(&self.inner).request_stream(build_json, binary, step_deadline)
+    }
+
     /// Terminate the runner after an adapter-level protocol decode failure.
     pub async fn fail_protocol(&self, reason: String) {
         self.inner.kill_runner(reason).await;
@@ -975,14 +1332,57 @@ fn spawn_stdout_task(
             match read_frame_async(&mut stdout).await {
                 Ok(None) => break,
                 Ok(Some((FrameKind::Json, payload))) => match decode_response_frame(payload) {
-                    Ok(resp) => {
-                        let id = resp.id();
-                        let tx = pending
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&id);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(Ok(resp));
+                    Ok(frame) => {
+                        let id = frame.id();
+                        match frame {
+                            ProcessFrame::Delta { payload, .. } => {
+                                let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                match map.get(&id) {
+                                    Some(PendingSender::Stream(tx)) => {
+                                        if tx.send(Ok(ProcessFrame::Delta { id, payload })).is_err()
+                                        {
+                                            map.remove(&id);
+                                        }
+                                    }
+                                    Some(PendingSender::Unary(_)) => {
+                                        read_err = Some(format!(
+                                            "unexpected streaming frame for unary request id={id}"
+                                        ));
+                                        break;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            ProcessFrame::Done { payload, .. } => {
+                                let sender = pending
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&id);
+                                match sender {
+                                    Some(PendingSender::Unary(tx)) => {
+                                        let _ = tx.send(Ok(ProcessResponse::Ok { payload }));
+                                    }
+                                    Some(PendingSender::Stream(tx)) => {
+                                        let _ = tx.send(Ok(ProcessFrame::Done { id, payload }));
+                                    }
+                                    None => {}
+                                }
+                            }
+                            ProcessFrame::Err { error, .. } => {
+                                let sender = pending
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&id);
+                                match sender {
+                                    Some(PendingSender::Unary(tx)) => {
+                                        let _ = tx.send(Ok(ProcessResponse::Err { error }));
+                                    }
+                                    Some(PendingSender::Stream(tx)) => {
+                                        let _ = tx.send(Ok(ProcessFrame::Err { id, error }));
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1035,8 +1435,8 @@ fn spawn_stdout_task(
                 .unwrap_or_else(|e| e.into_inner())
                 .drain()
                 .collect();
-            for (_, tx) in drained {
-                let _ = tx.send(Err(MelstrideError::RunnerCrashed(msg.clone())));
+            for (_, sender) in drained {
+                sender.send_crash(MelstrideError::RunnerCrashed(msg.clone()));
             }
 
             if let Some(child) = child_to_reap {
@@ -1085,8 +1485,8 @@ fn spawn_stdout_task(
             .unwrap_or_else(|e| e.into_inner())
             .drain()
             .collect();
-        for (_, tx) in drained {
-            let _ = tx.send(Err(MelstrideError::RunnerCrashed(msg.clone())));
+        for (_, sender) in drained {
+            sender.send_crash(MelstrideError::RunnerCrashed(msg.clone()));
         }
     });
 }
@@ -1109,7 +1509,7 @@ mod tests {
             // Simulate the old optimistic health check before teardown.
             assert!(thread_alive.load(Ordering::Acquire));
             started_tx.send(()).unwrap();
-            register_pending(&thread_pending, &thread_alive, 1, tx)
+            register_pending(&thread_pending, &thread_alive, 1, PendingSender::Unary(tx))
         });
         started_rx.recv().unwrap();
         alive.store(false, Ordering::Release);
@@ -1223,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_response_frame_validates_ok_and_error_envelopes() {
+    fn decode_response_frame_validates_ok_streaming_and_error_envelopes() {
         let ok_bytes = serde_json::to_vec(&serde_json::json!({
             "id": 7,
             "ok": true,
@@ -1231,11 +1631,26 @@ mod tests {
         }))
         .unwrap();
         match decode_response_frame(ok_bytes.clone()).unwrap() {
-            ProcessResponse::Ok { id, payload } => {
+            ProcessFrame::Done { id, payload } => {
                 assert_eq!(id, 7);
                 assert_eq!(payload, ok_bytes);
             }
-            ProcessResponse::Err { .. } => panic!("expected Ok"),
+            _ => panic!("expected Done"),
+        }
+
+        let delta_bytes = serde_json::to_vec(&serde_json::json!({
+            "id": 7,
+            "ok": true,
+            "done": false,
+            "delta": "hel"
+        }))
+        .unwrap();
+        match decode_response_frame(delta_bytes.clone()).unwrap() {
+            ProcessFrame::Delta { id, payload } => {
+                assert_eq!(id, 7);
+                assert_eq!(payload, delta_bytes);
+            }
+            _ => panic!("expected Delta"),
         }
 
         let err_bytes = serde_json::to_vec(&serde_json::json!({
@@ -1245,12 +1660,12 @@ mod tests {
         }))
         .unwrap();
         match decode_response_frame(err_bytes).unwrap() {
-            ProcessResponse::Err { id, error } => {
+            ProcessFrame::Err { id, error } => {
                 assert_eq!(id, 8);
                 assert_eq!(error.kind, RunnerErrorKind::InvalidInput);
                 assert_eq!(error.message, "bad");
             }
-            ProcessResponse::Ok { .. } => panic!("expected Err"),
+            _ => panic!("expected Err"),
         }
 
         let missing_err = serde_json::to_vec(&serde_json::json!({
@@ -1259,6 +1674,78 @@ mod tests {
         }))
         .unwrap();
         assert!(decode_response_frame(missing_err).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_stream_request_before_stdin_lock_never_writes_chat_frame() {
+        use melstride_core::capability::{ChatMessage, ChatRole};
+
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk = serde_json::from_value(serde_json::json!({"protocol": 1})).unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "stream-wire-test".into(),
+            deadline_base: Duration::from_secs(5),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(None)),
+        });
+        let locked = inner.stdin.lock().await;
+        let rx = inner.clone().request_stream(
+            |id| {
+                serde_json::to_vec(&RunnerRequest::Chat {
+                    id,
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hello".into(),
+                    }],
+                    max_tokens: None,
+                    temperature: None,
+                })
+                .map_err(FrameError::from)
+            },
+            None,
+            Duration::from_secs(5),
+        );
+        // Let the spawned driver task start and park on the stdin mutex before dropping rx.
+        tokio::task::yield_now().await;
+        drop(rx);
+        tokio::task::yield_now().await;
+        drop(locked);
+
+        let (kind, payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stdout))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(kind, FrameKind::Json);
+        assert_eq!(
+            serde_json::from_slice::<RunnerRequest>(&payload).unwrap(),
+            RunnerRequest::Cancel { id: 1 }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "cancelled stream request must not write a Chat frame after Cancel"
+        );
+        assert!(inner.pending.lock().unwrap().is_empty());
+        drop(inner);
+        child.kill().await.unwrap();
     }
 
     #[tokio::test]

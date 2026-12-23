@@ -107,22 +107,47 @@ pub trait Transcribe: Provider {
 
 // ── Chat ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChatRole {
     System,
     User,
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl ChatRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
 }
 
+/// Optional per-request generation controls for chat completion providers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ChatOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
 pub trait Chat: Provider {
-    /// Stream the reply as text deltas.
+    /// Stream the reply as text deltas using default options.
     fn chat(&self, messages: Vec<ChatMessage>) -> ResultStream<String>;
+
+    /// Stream the reply as text deltas with explicit generation options.
+    fn chat_with(&self, messages: Vec<ChatMessage>, _options: ChatOptions) -> ResultStream<String> {
+        self.chat(messages)
+    }
 }
 
 // ── Synthesize ───────────────────────────────────────────────────────
@@ -277,5 +302,31 @@ mod tests {
     fn capability_filter() {
         let ps = [desc("kokoro", Capability::Synthesize, true)];
         assert_eq!(pick(&ps, Capability::Vad, RoutePolicy::PreferLocal), None);
+    }
+
+    #[test]
+    fn chat_message_and_options_roundtrip_json() {
+        let msg = ChatMessage {
+            role: ChatRole::Assistant,
+            content: "hello".into(),
+        };
+        assert_eq!(msg.role.as_str(), "assistant");
+        let val = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            val,
+            serde_json::json!({"role": "assistant", "content": "hello"})
+        );
+        assert_eq!(serde_json::from_value::<ChatMessage>(val).unwrap(), msg);
+
+        let opts = ChatOptions {
+            max_tokens: Some(64),
+            temperature: None,
+        };
+        let opts_val = serde_json::to_value(opts).unwrap();
+        assert_eq!(opts_val, serde_json::json!({"max_tokens": 64}));
+        assert_eq!(
+            serde_json::from_value::<ChatOptions>(opts_val).unwrap(),
+            opts
+        );
     }
 }
