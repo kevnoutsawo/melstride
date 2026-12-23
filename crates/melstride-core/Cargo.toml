@@ -1,0 +1,24 @@
+[package]
+name = "melstride-core"
+description = "Pipeline orchestrator, state machine, config, and routing for Melstride"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+dirs = "6"
+keyring = "4"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

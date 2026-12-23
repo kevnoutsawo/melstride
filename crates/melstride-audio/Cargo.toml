@@ -1,0 +1,18 @@
+[package]
+name = "melstride-audio"
+description = "WAV decoding and preprocessing for Melstride"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+melstride-core = { workspace = true }
+hound = "3.5"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

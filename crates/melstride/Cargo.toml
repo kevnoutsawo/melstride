@@ -1,0 +1,33 @@
+[package]
+name = "melstride"
+description = "Melstride engine daemon: OpenAI/Ollama-compatible local voice API and model manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+melstride-core = { workspace = true }
+melstride-models = { workspace = true }
+melstride-asr = { workspace = true }
+melstride-polish = { workspace = true }
+melstride-audio = { workspace = true }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "multipart", "tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+futures-util = { version = "0.3", default-features = false }
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+clap = { version = "4", features = ["derive"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+hound = "3.5"
