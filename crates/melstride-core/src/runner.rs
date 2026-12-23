@@ -196,6 +196,108 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<u8>)>, Fra
     Ok(Some((kind, payload)))
 }
 
+// ── Stdout frame-pipe isolation ──────────────────────────────────────
+
+/// Private handle to the parent-connected stdout pipe carrying protocol frames.
+///
+/// Returned by [`claim_frame_pipe`], which duplicates the process's original
+/// stdout handle and redirects standard output (both OS/Rust and C runtime) to
+/// stderr so stray prints from native inference libraries never corrupt binary
+/// length-prefixed framing.
+#[cfg(any(unix, windows))]
+pub type FramePipe = std::fs::File;
+
+/// Fallback frame pipe type on platforms without explicit stdout isolation.
+#[cfg(not(any(unix, windows)))]
+pub type FramePipe = std::io::Stdout;
+
+/// Claim the process's original stdout pipe for exclusive length-prefixed
+/// protocol framing and redirect stray Rust and C/C++ stdout writes to stderr.
+///
+/// Call once at runner startup before initializing native engines or parsing
+/// arguments. The returned [`FramePipe`] owns a private, non-inheritable
+/// handle to the original parent stdout pipe, while process stdout (fd 1 on
+/// Unix; both CRT fd 1 and Win32 `STD_OUTPUT_HANDLE` on Windows) is redirected
+/// to stderr.
+pub fn claim_frame_pipe() -> std::io::Result<FramePipe> {
+    platform_stdio::claim_frame_pipe()
+}
+
+#[cfg(unix)]
+mod platform_stdio {
+    use std::ffi::c_int;
+    use std::fs::File;
+    use std::io::{self, ErrorKind};
+    use std::os::fd::AsFd;
+
+    unsafe extern "C" {
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    }
+
+    pub(super) fn claim_frame_pipe() -> io::Result<File> {
+        let owned = io::stdout().as_fd().try_clone_to_owned()?;
+        loop {
+            // SAFETY: fd 1 (stdout) and fd 2 (stderr) are standard descriptors;
+            // `dup2(2, 1)` atomically redirects fd 1 to stderr while `owned`
+            // keeps pointing at the original parent-connected stdout pipe.
+            if unsafe { dup2(2, 1) } >= 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(File::from(owned))
+    }
+}
+
+#[cfg(windows)]
+mod platform_stdio {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{AsHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(which: u32, handle: RawHandle) -> i32;
+    }
+    unsafe extern "C" {
+        fn _dup2(source: i32, dest: i32) -> i32;
+        fn _get_osfhandle(fd: i32) -> isize;
+    }
+
+    pub(super) fn claim_frame_pipe() -> io::Result<File> {
+        // The supervisor always opens both pipes. Preserve stdout before
+        // redirecting the CRT descriptor and the Win32 handle used by Rust.
+        let pipe = io::stdout().as_handle().try_clone_to_owned()?;
+        // SAFETY: runs at startup before threads, with stderr on CRT fd 2.
+        if unsafe { _dup2(2, 1) } != 0 {
+            return Err(io::Error::other("cannot redirect native runner stdout"));
+        }
+        // SAFETY: fd 1 now owns a valid duplicate of stderr. The CRT keeps
+        // it open for the rest of the process. SetStdHandle borrows it.
+        let handle = unsafe { _get_osfhandle(1) };
+        if matches!(handle, -2..=0) {
+            return Err(io::Error::other("invalid redirected stdout handle"));
+        }
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle as RawHandle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from(pipe))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform_stdio {
+    use std::io;
+
+    pub(super) fn claim_frame_pipe() -> io::Result<io::Stdout> {
+        Ok(io::stdout())
+    }
+}
+
 // ── Messages (D4, D7) ────────────────────────────────────────────────
 
 /// Metadata from a live runner subprocess, exposed by `Provider::runner_info`

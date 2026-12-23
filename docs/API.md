@@ -136,8 +136,8 @@ curl -s $U/openapi.json | jq '.paths | keys'
 ### `GET /v1/models`
 
 Lists downloaded transcription and GGUF chat models, plus configured
-providers allowed by routing. Downloaded chat weights appear even if the
-optional llama.cpp runner has not been built.
+providers allowed by routing. Local chat models require a CPU llama.cpp runner that passes the startup
+probe. Restart the server after installing or replacing the runner.
 
 ```sh
 curl -s $U/v1/models
@@ -331,7 +331,7 @@ keep_alive = "5m"         # idle time before a model unloads
 parallel = 1              # concurrent local inferences (they share the cores)
 max_upload_mb = 25
 memory_reserve_mb = 1024  # RAM kept free for the rest of the system
-runner_threads = 0        # 0 = auto (physical core count)
+runner_threads = 0        # 0 = auto (available cores and model-specific tuning)
 runner_backend = "auto"   # auto | cpu | vulkan
 runner_dir = ""           # empty = next to the melstride executable (never PATH)
 # preload = true          # omitted = true in desktop profile, false in server profile

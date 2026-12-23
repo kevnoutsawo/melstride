@@ -205,7 +205,7 @@ pub struct Scheduler {
     loaded: Mutex<HashMap<String, Entry>>,
     /// Serializes loads, so two requests never load the same model twice or
     /// race each other's memory accounting.
-    load_lock: tokio::sync::Mutex<()>,
+    load_lock: Arc<tokio::sync::Mutex<()>>,
     loader: Loader,
     mem_probe: MemProbe,
     reserve_mb: u64,
@@ -250,7 +250,7 @@ impl Scheduler {
     ) -> Arc<Self> {
         Arc::new(Self {
             loaded: Mutex::new(HashMap::new()),
-            load_lock: tokio::sync::Mutex::new(()),
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
             loader,
             mem_probe,
             reserve_mb,
@@ -299,25 +299,22 @@ impl Scheduler {
             return Ok(l);
         }
 
-        // Run the cold load inside a detached task that owns `load_lock` for
-        // the full load. If the caller drops `acquire` mid-load, the load
-        // finishes and leaves the model resident (idle, default keep_alive) so
-        // a concurrent or follow-up acquire cannot start a second load against
-        // the same free-RAM reading.
+        // Wait in the caller so cancellation removes the waiter. A warm hit
+        // returns in the same poll that changes retention and priority.
+        let loading = self.load_lock.clone().lock_owned().await;
+        if let Some(lease) = self.lease_existing(key, keep_alive, prio) {
+            return Ok(lease);
+        }
+        // Only the cold load must outlive cancellation to prevent duplicates.
         let sched = self.clone();
         let info = info.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let key = info.reference.as_str();
-            let _loading = sched.load_lock.lock().await;
+            let _loading = loading;
             if tx.is_closed() {
                 return;
             }
-            if let Some(l) = sched.lease_existing(key, keep_alive, prio) {
-                let _ = tx.send(Ok(l));
-                return;
-            }
-
             let need_mb = estimate_mb(&info);
             if let Err(e) = sched.make_room(need_mb, prio) {
                 let _ = tx.send(Err(e));
@@ -644,6 +641,33 @@ mod tests {
 
     async fn use_once(s: &Arc<Scheduler>, m: &ModelInfo, p: Priority) -> Result<(), SchedError> {
         s.acquire(m, PathBuf::new(), None, p).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_acquire_cannot_change_retention_or_priority() {
+        let (s, _) = sched(None);
+        let m = model("queued", 104);
+        let guard = s.load_lock.lock().await;
+        {
+            let request = s.acquire(
+                &m,
+                PathBuf::new(),
+                Some(Some(Duration::ZERO)),
+                Priority::Dictation,
+            );
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("acquired while locked"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(guard);
+        use_once(&s, &m, Priority::Api).await.unwrap();
+        let loaded = s.loaded.lock().unwrap();
+        let entry = &loaded[&m.reference];
+        assert_eq!(entry.priority, Priority::Api);
+        assert_eq!(entry.keep_alive, None);
     }
 
     #[tokio::test]

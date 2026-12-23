@@ -806,13 +806,11 @@ async fn model_management() {
     };
     // Another process (e.g. `melstride pull`) holding a model's flock -> 409.
     let hold = |r: &str| {
-        let path = f
+        let lock_path = f
             .state
             .downloads
-            .model_path(f.state.registry.resolve(r).unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut lock_path = path.into_os_string();
-        lock_path.push(".lock");
+            .lock_path(f.state.registry.resolve(r).unwrap());
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         let held = std::fs::File::create(lock_path).unwrap();
         held.try_lock().unwrap();
         held

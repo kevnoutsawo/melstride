@@ -29,6 +29,28 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// `runtime` field (`transcribe.cpp` via `melstride-runner-transcribe`, `llama.cpp`
 /// via `melstride-runner-llama`; legacy `whisper.cpp` fails explicitly).
 pub fn model_loader(language: Option<String>, runner_opts: RunnerSpawnOptions) -> Loader {
+    supervised_loader(language, runner_opts, None)
+}
+
+async fn during_startup<T>(
+    stop: Option<watch::Receiver<bool>>,
+    load: impl Future<Output = Result<T, melstride_core::MelstrideError>>,
+) -> Result<T, melstride_core::MelstrideError> {
+    let Some(mut rx) = stop else {
+        return load.await;
+    };
+    tokio::select! {
+        biased;
+        _ = rx.wait_for(|s| *s) => Err(melstride_core::MelstrideError::Model("server stopping during runner startup".into())),
+        result = load => result,
+    }
+}
+
+fn supervised_loader(
+    language: Option<String>,
+    runner_opts: RunnerSpawnOptions,
+    stop: Option<watch::Receiver<bool>>,
+) -> Loader {
     let transcribe_opts = runner_opts.clone();
     let chat_opts = runner_opts;
     Arc::new(move |info: &ModelInfo, path: &Path| match info.runtime {
@@ -36,17 +58,17 @@ pub fn model_loader(language: Option<String>, runner_opts: RunnerSpawnOptions) -
             // The scheduler runs `Loader` on Tokio's blocking pool, so we drive
             // the async runner spawn + handshake on the current runtime handle
             // without changing the synchronous `Loader` trait shape.
-            let runner = tokio::runtime::Handle::current().block_on(RunnerTranscriber::spawn(
-                info,
-                path,
-                language.clone(),
-                &transcribe_opts,
+            let runner = tokio::runtime::Handle::current().block_on(during_startup(
+                stop.clone(),
+                RunnerTranscriber::spawn(info, path, language.clone(), &transcribe_opts),
             ))?;
             Ok(LoadedProvider::transcribe(runner))
         }
         ModelRuntime::LlamaCpp => {
-            let runner = tokio::runtime::Handle::current()
-                .block_on(RunnerChat::spawn(info, path, &chat_opts))?;
+            let runner = tokio::runtime::Handle::current().block_on(during_startup(
+                stop.clone(),
+                RunnerChat::spawn(info, path, &chat_opts),
+            ))?;
             Ok(LoadedProvider::chat(runner))
         }
         ModelRuntime::WhisperCpp => Err(melstride_core::MelstrideError::Model(format!(
@@ -156,6 +178,15 @@ pub fn build_state(
     profile: Profile,
     extra_hosts: Vec<String>,
 ) -> Result<Arc<AppState>, BoxError> {
+    build_state_with_stop(config, profile, extra_hosts, None)
+}
+
+fn build_state_with_stop(
+    config: &MelstrideConfig,
+    profile: Profile,
+    extra_hosts: Vec<String>,
+    stop: Option<watch::Receiver<bool>>,
+) -> Result<Arc<AppState>, BoxError> {
     let dc = &config.daemon;
     // Validate before probing hardware, loading providers or binding a listener.
     let security = match profile {
@@ -176,7 +207,7 @@ pub fn build_state(
         && runner_opts.backend != "vulkan"
         && has_local_chat(runner_opts.runner_dir.as_deref());
     let scheduler = Scheduler::new(
-        model_loader(language, runner_opts),
+        supervised_loader(language, runner_opts, stop),
         Arc::new(HardwareProfiler::available_ram_mb),
         dc.memory_reserve_mb,
         parse_keep_alive(&dc.keep_alive)?,
@@ -316,8 +347,12 @@ pub async fn run(profile: Profile, bind: Option<SocketAddr>) -> Result<(), BoxEr
         }
     };
 
-    let state =
-        tokio::task::spawn_blocking(move || build_state(&config, profile, extra_hosts)).await??;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let load_stop = stop_rx.clone();
+    let state = tokio::task::spawn_blocking(move || {
+        build_state_with_stop(&config, profile, extra_hosts, Some(load_stop))
+    })
+    .await??;
     tracing::info!(
         tier = %state.hw.tier(),
         fingerprint = %state.hw.fingerprint(),
@@ -326,17 +361,19 @@ pub async fn run(profile: Profile, bind: Option<SocketAddr>) -> Result<(), BoxEr
         env!("CARGO_PKG_VERSION"),
     );
 
-    let scheduler = state.scheduler.clone();
+    let scheduler = Arc::downgrade(&state.scheduler);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            let Some(scheduler) = scheduler.upgrade() else {
+                break;
+            };
             scheduler.reap();
         }
     });
 
     let app = router(state.clone());
-    let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
         let _ = stop_tx.send(true);
@@ -386,6 +423,20 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_runner_load() {
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(during_startup::<()>(Some(rx), std::future::pending()));
+        tokio::task::yield_now().await;
+        tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
     #[test]
     fn topology_limits_only_automatic_tiny_threads() {
         let mut hw = super::HardwareProfile {

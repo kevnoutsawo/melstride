@@ -23,9 +23,9 @@ use std::time::Instant;
 use clap::{Parser, ValueEnum};
 use melstride_core::TranscriptionSegment;
 use melstride_core::runner::{
-    FrameError, FrameKind, PROTOCOL_VERSION, ReadyMessage, ReadyOk, RunnerError, RunnerErrorKind,
-    RunnerRequest, RunnerResponse, RunnerTimings, TranscribeOk, bytes_to_pcm, read_frame,
-    write_json,
+    FrameError, FrameKind, FramePipe, PROTOCOL_VERSION, ReadyMessage, ReadyOk, RunnerError,
+    RunnerErrorKind, RunnerRequest, RunnerResponse, RunnerTimings, TranscribeOk, bytes_to_pcm,
+    claim_frame_pipe, read_frame, write_json,
 };
 use transcribe_cpp::{
     Backend, CancelToken, Device, DeviceType, Error as TranscribeError, Model, ModelOptions,
@@ -304,6 +304,20 @@ impl Engine {
 }
 
 #[cfg(debug_assertions)]
+fn emit_fake_c_stdout(msg: &std::ffi::CStr) {
+    unsafe extern "C" {
+        fn puts(s: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn fflush(stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    }
+    // SAFETY: `msg` is a valid NUL-terminated C string; `fflush(NULL)` flushes
+    // all open C output streams (including `stdout`).
+    unsafe {
+        puts(msg.as_ptr());
+        fflush(std::ptr::null_mut());
+    }
+}
+
+#[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 fn run_fake(
     delay_ms: u64,
@@ -324,6 +338,7 @@ fn run_fake(
             *handled, job.id
         );
         let _ = io::stdout().flush();
+        emit_fake_c_stdout(c"stray C stdout noise before fake request");
     }
     if panic_after.is_some_and(|n| *handled > n) {
         panic!(
@@ -786,6 +801,7 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
         if args.fake_print_stdout {
             println!("stray stdout noise during fake startup");
             let _ = io::stdout().flush();
+            emit_fake_c_stdout(c"stray C stdout noise during fake startup");
         }
         let backend = match args.backend {
             BackendArg::Auto | BackendArg::Cpu => "cpu",
@@ -828,32 +844,6 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
         .as_deref()
         .ok_or_else(|| "missing required argument --model <path>".to_string())?;
     load_real_engine(model_path, args, cancel)
-}
-
-#[cfg(unix)]
-type FramePipe = std::fs::File;
-#[cfg(not(unix))]
-type FramePipe = io::Stdout;
-
-/// Duplicate fd 1 into a private close-on-exec descriptor for length-prefixed
-/// frames and redirect fd 1 to fd 2 so stray stdout output from native code
-/// (transcribe.cpp / ggml) lands on stderr instead of corrupting the framing.
-#[cfg(unix)]
-fn claim_frame_pipe() -> io::Result<FramePipe> {
-    use std::os::fd::AsFd;
-    let owned = io::stdout().as_fd().try_clone_to_owned()?;
-    // SAFETY: fd 1 (stdout) and fd 2 (stderr) are standard descriptors;
-    // `dup2(2, 1)` atomically redirects fd 1 to stderr while `owned` keeps
-    // pointing at the original parent-connected stdout pipe.
-    if unsafe { libc::dup2(2, 1) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(std::fs::File::from(owned))
-}
-
-#[cfg(not(unix))]
-fn claim_frame_pipe() -> io::Result<FramePipe> {
-    Ok(io::stdout())
 }
 
 fn send_response(stdout: &Mutex<BufWriter<FramePipe>>, resp: &RunnerResponse) {
@@ -919,7 +909,7 @@ fn main() -> ExitCode {
     let frame_pipe = match claim_frame_pipe() {
         Ok(pipe) => pipe,
         Err(e) => {
-            eprintln!("runner: failed to isolate frame pipe on fd 1: {e}");
+            eprintln!("runner: failed to isolate stdout frame pipe: {e}");
             return ExitCode::from(1);
         }
     };

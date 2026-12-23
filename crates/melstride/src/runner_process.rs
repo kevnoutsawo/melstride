@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -422,6 +422,46 @@ async fn reap_killed_child(mut child: Child) {
     }
 }
 
+const WRITE_PENDING: u8 = 0;
+const WRITE_STARTED: u8 = 1;
+const WRITE_SKIPPED: u8 = 2;
+
+/// Tracks whether a request's detached write task has claimed `stdin` and
+/// started writing its frame, or was skipped before writing anything.
+struct WriteState(AtomicU8);
+
+impl WriteState {
+    fn new() -> Self {
+        Self(AtomicU8::new(WRITE_PENDING))
+    }
+
+    fn is_skipped(&self) -> bool {
+        self.0.load(Ordering::Acquire) == WRITE_SKIPPED
+    }
+
+    fn try_start(&self) -> bool {
+        self.0
+            .compare_exchange(
+                WRITE_PENDING,
+                WRITE_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn try_skip(&self) -> bool {
+        self.0
+            .compare_exchange(
+                WRITE_PENDING,
+                WRITE_SKIPPED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 /// Sends `cancel` and removes a pending request if its future is dropped mid-flight.
 struct CancelGuard {
     id: u64,
@@ -429,7 +469,7 @@ struct CancelGuard {
     pending: Arc<Mutex<PendingMap>>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     alive: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
+    write_state: Arc<WriteState>,
 }
 
 impl Drop for CancelGuard {
@@ -437,7 +477,7 @@ impl Drop for CancelGuard {
         if !self.armed {
             return;
         }
-        self.cancelled.store(true, Ordering::Release);
+        let _ = self.write_state.try_skip();
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -498,12 +538,13 @@ impl Drop for ProcessInner {
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
                 if let Some(stdin) = pending_stdin
-                    && let Ok(mut guard) = tokio::time::timeout(SHUTDOWN_GRACE, stdin.lock()).await
+                    && let Ok(mut guard) = tokio::time::timeout_at(deadline, stdin.lock()).await
                 {
                     *guard = None;
                 }
-                if tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
+                if tokio::time::timeout_at(deadline, child.wait())
                     .await
                     .is_err()
                 {
@@ -519,9 +560,9 @@ impl Drop for ProcessInner {
             let _ = std::thread::Builder::new()
                 .name("runner-reap".into())
                 .spawn(move || {
+                    let deadline = Instant::now() + SHUTDOWN_GRACE;
                     if let Some(stdin) = pending_stdin {
-                        let lock_deadline = Instant::now() + SHUTDOWN_GRACE;
-                        while Instant::now() < lock_deadline {
+                        while Instant::now() < deadline {
                             if let Ok(mut guard) = stdin.try_lock() {
                                 *guard = None;
                                 break;
@@ -529,7 +570,6 @@ impl Drop for ProcessInner {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
-                    let deadline = Instant::now() + SHUTDOWN_GRACE;
                     let mut wait_ms = 1u64;
                     let exited = loop {
                         match child.try_wait() {
@@ -641,6 +681,14 @@ impl ProcessInner {
         }
     }
 
+    fn timeout_message(&self, deadline: Duration) -> String {
+        format!(
+            "runner timed out after {:.1}s on '{}'",
+            deadline.as_secs_f64(),
+            self.label
+        )
+    }
+
     fn spawn_deadline_cleanup(
         self: &Arc<Self>,
         id: u64,
@@ -649,11 +697,7 @@ impl ProcessInner {
     ) -> tokio::task::JoinHandle<Result<ProcessReply, MelstrideError>> {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let msg = format!(
-                "runner timed out after {:.1}s on '{}'",
-                deadline.as_secs_f64(),
-                inner.label
-            );
+            let msg = inner.timeout_message(deadline);
             let cancel_sent = tokio::time::timeout(SHUTDOWN_GRACE, async {
                 let mut stdin_guard = inner.stdin.lock().await;
                 if let Some(w) = stdin_guard.as_mut() {
@@ -715,7 +759,7 @@ impl ProcessInner {
         if !register_pending(&self.pending, &self.alive, id, PendingSender::Unary(tx)) {
             return Err(MelstrideError::RunnerCrashed(self.crash_message()));
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let write_state = Arc::new(WriteState::new());
 
         let mut guard = CancelGuard {
             id,
@@ -723,7 +767,7 @@ impl ProcessInner {
             pending: Arc::clone(&self.pending),
             stdin: Arc::clone(&self.stdin),
             alive: Arc::clone(&self.alive),
-            cancelled: Arc::clone(&cancelled),
+            write_state: Arc::clone(&write_state),
         };
 
         let started = tokio::time::Instant::now();
@@ -734,18 +778,22 @@ impl ProcessInner {
         // future mid-write cannot leave half a frame on the pipe. Bound waiting
         // on the write by `deadline_base` so a frozen runner whose pipe filled
         // up enters the deadline path instead of hanging forever.
-        let write_cancelled = Arc::clone(&cancelled);
+        let task_write_state = Arc::clone(&write_state);
         let write_task = tokio::spawn(async move {
-            let mut stdin_guard = stdin.lock().await;
-            // Check while holding stdin: a cancel either prevents this request
-            // entirely or follows its complete frame, never overtaking it.
-            if write_cancelled.load(Ordering::Acquire) {
+            if task_write_state.is_skipped() {
                 return Ok(());
             }
-            match stdin_guard.as_mut() {
-                Some(w) => write_request_async(w, &json, binary.as_ref()).await,
-                None => Err(FrameError::UnexpectedEof),
+            let mut stdin_guard = stdin.lock().await;
+            let Some(w) = stdin_guard.as_mut() else {
+                return Err(FrameError::UnexpectedEof);
+            };
+            // Claim the write while holding stdin: a cancel or write timeout
+            // either prevents this request entirely or follows its complete
+            // frame, never overtaking it or cancelling an unsent request.
+            if !task_write_state.try_start() {
+                return Ok(());
             }
+            write_request_async(w, &json, binary.as_ref()).await
         });
         let write_result = match tokio::time::timeout(write_deadline, write_task).await {
             Ok(Ok(res)) => res,
@@ -753,8 +801,24 @@ impl ProcessInner {
                 "runner write task failed: {e}"
             )))),
             Err(_elapsed) => {
-                cancelled.store(true, Ordering::Release);
                 guard.armed = false;
+                if write_state.try_skip() {
+                    let was_pending = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id)
+                        .is_some();
+                    if !was_pending && !self.alive.load(Ordering::Acquire) {
+                        return match rx.try_recv() {
+                            Ok(Err(crash)) => Err(crash),
+                            _ => Err(MelstrideError::RunnerCrashed(self.crash_message())),
+                        };
+                    }
+                    return Err(MelstrideError::RunnerTimeout(
+                        self.timeout_message(write_deadline),
+                    ));
+                }
                 let handle = self.spawn_deadline_cleanup(id, rx, write_deadline);
                 return match handle.await {
                     Ok(res) => res,
@@ -830,11 +894,7 @@ impl ProcessInner {
     ) -> tokio::task::JoinHandle<StreamCleanup> {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let msg = format!(
-                "runner timed out after {:.1}s on '{}'",
-                deadline.as_secs_f64(),
-                inner.label
-            );
+            let msg = inner.timeout_message(deadline);
             let cancel_sent = tokio::time::timeout(SHUTDOWN_GRACE, async {
                 let mut stdin_guard = inner.stdin.lock().await;
                 if let Some(w) = stdin_guard.as_mut() {
@@ -941,30 +1001,33 @@ impl ProcessInner {
             return out_rx;
         }
 
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let write_state = Arc::new(WriteState::new());
         let guard = CancelGuard {
             id,
             armed: true,
             pending: Arc::clone(&self.pending),
             stdin: Arc::clone(&self.stdin),
             alive: Arc::clone(&self.alive),
-            cancelled: Arc::clone(&cancelled),
+            write_state: Arc::clone(&write_state),
         };
 
         tokio::spawn(async move {
             let write_deadline = self.deadline_base;
             let mut guard = guard;
             let stdin = Arc::clone(&self.stdin);
-            let write_cancelled = Arc::clone(&cancelled);
+            let task_write_state = Arc::clone(&write_state);
             let write_task = tokio::spawn(async move {
-                let mut stdin_guard = stdin.lock().await;
-                if write_cancelled.load(Ordering::Acquire) {
+                if task_write_state.is_skipped() {
                     return Ok(());
                 }
-                match stdin_guard.as_mut() {
-                    Some(w) => write_request_async(w, &json, binary.as_ref()).await,
-                    None => Err(FrameError::UnexpectedEof),
+                let mut stdin_guard = stdin.lock().await;
+                let Some(w) = stdin_guard.as_mut() else {
+                    return Err(FrameError::UnexpectedEof);
+                };
+                if !task_write_state.try_start() {
+                    return Ok(());
                 }
+                write_request_async(w, &json, binary.as_ref()).await
             });
 
             let timed_write = tokio::select! {
@@ -979,8 +1042,25 @@ impl ProcessInner {
                     "runner write task failed: {e}"
                 )))),
                 Err(_elapsed) => {
-                    cancelled.store(true, Ordering::Release);
                     guard.armed = false;
+                    if write_state.try_skip() {
+                        let was_pending = self
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id)
+                            .is_some();
+                        let err = if !was_pending && !self.alive.load(Ordering::Acquire) {
+                            match frame_rx.try_recv() {
+                                Ok(Err(crash)) => crash,
+                                _ => MelstrideError::RunnerCrashed(self.crash_message()),
+                            }
+                        } else {
+                            MelstrideError::RunnerTimeout(self.timeout_message(write_deadline))
+                        };
+                        let _ = out_tx.send(Err(err)).await;
+                        return;
+                    }
                     let handle = self.spawn_stream_deadline_cleanup(id, frame_rx, write_deadline);
                     if let Ok((deltas, terminal)) = handle.await {
                         for d in deltas {
@@ -1744,6 +1824,192 @@ mod tests {
             "cancelled stream request must not write a Chat frame after Cancel"
         );
         assert!(inner.pending.lock().unwrap().is_empty());
+        drop(inner);
+        child.kill().await.unwrap();
+    }
+
+    #[test]
+    fn write_state_transitions_are_mutually_exclusive() {
+        let skipped = WriteState::new();
+        assert!(!skipped.is_skipped());
+        assert!(skipped.try_skip());
+        assert!(skipped.is_skipped());
+        assert!(!skipped.try_start());
+        assert!(!skipped.try_skip());
+
+        let started = WriteState::new();
+        assert!(started.try_start());
+        assert!(!started.is_skipped());
+        assert!(!started.try_skip());
+        assert!(!started.try_start());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unary_write_timeout_before_stdin_lock_keeps_runner_alive() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk = serde_json::from_value(serde_json::json!({"protocol": 1})).unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "unary-write-timeout-test".into(),
+            deadline_base: Duration::from_millis(50),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(Some(child))),
+        });
+
+        let locked = inner.stdin.lock().await;
+        let started = Instant::now();
+        let err = inner
+            .clone()
+            .request(
+                |id| {
+                    serde_json::to_vec(&RunnerRequest::Transcribe { id, language: None })
+                        .map_err(FrameError::from)
+                },
+                Some(RequestBinary::Pcm(vec![0.1; 1600])),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, MelstrideError::RunnerTimeout(_)),
+            "expected RunnerTimeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < SHUTDOWN_GRACE,
+            "write timeout stalled for {:?}",
+            started.elapsed()
+        );
+        assert!(inner.pending.lock().unwrap().is_empty());
+
+        drop(locked);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "skipped write-timeout request must not write request or Cancel frames"
+        );
+        assert!(inner.alive.load(Ordering::Acquire));
+        assert!(inner.dead_reason.lock().unwrap().is_none());
+        assert!(inner.stdin.lock().await.is_some());
+        {
+            let mut child_guard = inner.child.lock().unwrap();
+            let child = child_guard
+                .as_mut()
+                .expect("runner child must not be taken");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "healthy runner child must still be running"
+            );
+        }
+
+        let mut child = inner.child.lock().unwrap().take().unwrap();
+        drop(inner);
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_write_timeout_before_stdin_lock_keeps_runner_alive() {
+        use melstride_core::capability::{ChatMessage, ChatRole};
+
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk = serde_json::from_value(serde_json::json!({"protocol": 1})).unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "stream-write-timeout-test".into(),
+            deadline_base: Duration::from_millis(50),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(Some(child))),
+        });
+
+        let locked = inner.stdin.lock().await;
+        let started = Instant::now();
+        let mut rx = inner.clone().request_stream(
+            |id| {
+                serde_json::to_vec(&RunnerRequest::Chat {
+                    id,
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hello".into(),
+                    }],
+                    max_tokens: None,
+                    temperature: None,
+                })
+                .map_err(FrameError::from)
+            },
+            None,
+            Duration::from_secs(5),
+        );
+
+        let err = rx
+            .recv()
+            .await
+            .expect("stream must emit timeout error")
+            .unwrap_err();
+        assert!(
+            matches!(err, MelstrideError::RunnerTimeout(_)),
+            "expected RunnerTimeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < SHUTDOWN_GRACE,
+            "stream write timeout stalled for {:?}",
+            started.elapsed()
+        );
+        assert!(rx.recv().await.is_none());
+        assert!(inner.pending.lock().unwrap().is_empty());
+
+        drop(locked);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "skipped stream write-timeout request must not write request or Cancel frames"
+        );
+        assert!(inner.alive.load(Ordering::Acquire));
+        assert!(inner.dead_reason.lock().unwrap().is_none());
+        assert!(inner.stdin.lock().await.is_some());
+        {
+            let mut child_guard = inner.child.lock().unwrap();
+            let child = child_guard
+                .as_mut()
+                .expect("runner child must not be taken");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "healthy runner child must still be running"
+            );
+        }
+
+        let mut child = inner.child.lock().unwrap().take().unwrap();
         drop(inner);
         child.kill().await.unwrap();
     }

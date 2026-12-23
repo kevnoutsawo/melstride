@@ -46,7 +46,7 @@ keep_alive = "5m"
 parallel = 1
 max_upload_mb = 25
 memory_reserve_mb = 1024
-runner_threads = 0        # 0 = auto (physical core count)
+runner_threads = 0        # 0 = auto (available cores and model-specific tuning)
 runner_backend = "auto"   # auto | cpu | vulkan
 runner_dir = ""           # empty = next to the melstride executable
 # preload = true          # omitted = true in desktop profile, false in server profile

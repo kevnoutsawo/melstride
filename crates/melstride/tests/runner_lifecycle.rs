@@ -323,6 +323,7 @@ async fn keep_alive_zero_ends_runner_process_after_response() {
     let spawned = pids.lock().unwrap().clone();
     assert_eq!(spawned.len(), 1);
     let pid = spawned[0];
+    assert!(pid > 0, "expected a running child process");
 
     let (_, _, ps_body) = send(&f.app, get_req("/api/ps")).await;
     let ps: Value = serde_json::from_str(&ps_body).unwrap();
@@ -499,6 +500,7 @@ async fn delay_beyond_deadline_returns_504_and_kills_runner() {
     assert_eq!(err["error"]["type"], "runner_timeout");
 
     let pid = pids.lock().unwrap()[0];
+    assert!(pid > 0, "expected a running child process");
     #[cfg(target_os = "linux")]
     assert!(
         wait_until_exited(pid, Duration::from_secs(2)).await,
@@ -628,8 +630,10 @@ async fn protocol_mismatch_and_missing_binary_return_500_with_actionable_errors(
     .await;
     let _ = std::fs::remove_dir_all(&empty_dir);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let message = response["error"]["message"].as_str().unwrap();
     assert!(
-        body.contains(&empty_dir.display().to_string()) && body.contains("cargo build"),
+        message.contains(&empty_dir.display().to_string()) && message.contains("cargo build"),
         "expected searched path and build hint in error: {body}"
     );
 }
@@ -897,6 +901,7 @@ async fn shared_lifecycle_covers_whisper_and_parakeet_dispatch_preload_language_
         "whisper:tiny should be unloaded after keep_alive=0: {ps_after}"
     );
     let tiny_pid = tiny_pids.lock().unwrap()[0];
+    assert!(tiny_pid > 0, "expected a running child process");
     #[cfg(target_os = "linux")]
     assert!(
         wait_until_exited(tiny_pid, Duration::from_secs(2)).await,
@@ -984,6 +989,7 @@ async fn whisper_runner_handles_cancellation_timeout_crash_respawn_and_protocol_
         "runner_timeout"
     );
     let timeout_pid = timeout_pids.lock().unwrap()[0];
+    assert!(timeout_pid > 0, "expected a running child process");
     #[cfg(target_os = "linux")]
     assert!(wait_until_exited(timeout_pid, Duration::from_secs(2)).await);
     drop(f_timeout);
@@ -1089,8 +1095,10 @@ async fn whisper_runner_handles_cancellation_timeout_crash_respawn_and_protocol_
 }
 
 /// Drop guard so the spawned `melstride` child is always terminated even on test panic.
+#[cfg(target_os = "linux")]
 struct ChildGuard(Option<std::process::Child>);
 
+#[cfg(target_os = "linux")]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -1297,6 +1305,7 @@ async fn dropping_request_during_deadline_grace_still_kills_hung_runner() {
         .await
         .expect("spawn fake runner");
     let pid = runner.info().pid;
+    assert!(pid > 0, "expected a running child process");
 
     // 0.1 s audio + 150 ms deadline_base = 250 ms deadline. Drop the request
     // future 100 ms after the deadline (mid-grace); the spawned deadline task
@@ -1318,8 +1327,8 @@ async fn dropping_request_during_deadline_grace_still_kills_hung_runner() {
         wait_until_exited(pid, Duration::from_secs(4)).await,
         "hung runner pid {pid} survived > 4s after dropping request during deadline grace"
     );
-    // Give the kill_runner task a moment to finish updating `alive` if exit beat it.
-    let health_deadline = Instant::now() + Duration::from_secs(1);
+    // Non-Linux platforms reach this check during the two-second grace period.
+    let health_deadline = Instant::now() + Duration::from_secs(4);
     while runner.is_healthy() && Instant::now() < health_deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1341,6 +1350,7 @@ async fn protocol_error_fails_pending_request_fast_and_kills_runner() {
         .await
         .expect("spawn fake runner");
     let pid = runner.info().pid;
+    assert!(pid > 0, "expected a running child process");
 
     let ok = runner
         .transcribe(AudioBuffer::new(vec![0.1f32; 1600]), None)
@@ -1382,6 +1392,7 @@ async fn dropping_runner_returns_immediately_and_exits_in_background() {
         .await
         .expect("spawn fake runner");
     let pid = runner.info().pid;
+    assert!(pid > 0, "expected a running child process");
 
     let out = runner
         .transcribe(AudioBuffer::new(vec![0.1f32; 1600]), None)
@@ -1418,6 +1429,7 @@ async fn frozen_runner_blocked_write_times_out_and_kills_without_deadlock() {
         .await
         .expect("spawn fake runner");
     let pid = runner.info().pid;
+    assert!(pid > 0, "expected a running child process");
 
     // 60 s of 16 kHz mono f32 PCM (~3.84 MB) exceeds the kernel pipe buffer so
     // the writer blocks holding the stdin mutex until the runner is killed.
@@ -1520,6 +1532,7 @@ async fn deadline_keeps_runner_that_obeys_cancel_and_returns_grace_result() {
         .await
         .expect("spawn grace fake runner");
     let grace_pid = grace_runner.info().pid;
+    assert!(grace_pid > 0, "expected a running child process");
     let out = grace_runner
         .transcribe(AudioBuffer::new(vec![0.1f32; 1600]), None)
         .await
@@ -1541,6 +1554,7 @@ async fn compute_thread_panic_exits_runner_fast_with_panic_message() {
         .await
         .expect("spawn fake runner");
     let pid = runner.info().pid;
+    assert!(pid > 0, "expected a running child process");
 
     let ok = runner
         .transcribe(AudioBuffer::new(vec![0.1f32; 1600]), None)
@@ -1866,6 +1880,7 @@ async fn shared_scheduler_coexistence_lru_eviction_and_dictation_protection_acro
     let (_, _, ps_dict) = send(&f.app, get_req("/api/ps")).await;
     let ps_dict: Value = serde_json::from_str(&ps_dict).unwrap();
     let small_pid = ps_dict["models"][0]["pid"].as_u64().unwrap() as u32;
+    assert!(small_pid > 0, "expected a running child process");
 
     let (status, _, err_body) = send(
         &f.app,
@@ -2077,6 +2092,7 @@ async fn chat_runner_cancels_for_dictation_and_handles_crash_mid_stream_timeout_
         "runner_timeout"
     );
     let hung_pid = timeout_pids.lock().unwrap()[0];
+    assert!(hung_pid > 0, "expected a running child process");
     #[cfg(target_os = "linux")]
     assert!(
         wait_until_exited(hung_pid, Duration::from_secs(2)).await,

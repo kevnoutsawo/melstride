@@ -44,3 +44,12 @@ over automatic (4609–7369 ms). Page caches were not flushed.
 For sustained CPU contention on this processor, try setting
 `runner_threads = 6` under `[daemon]` and repeat the benchmark.
 Recheck on other CPU topologies and with other models before generalizing.
+
+### Calibrated thread selection
+
+The default now uses six threads for Whisper Tiny on the measured 2P/8E
+topology with 12 logical CPUs, subject to available parallelism. Explicit
+thread counts still win. On a repeat five-request run, automatic selection
+versus a forced ten threads gave warm ASR medians of 425 vs 422 ms idle and
+573 vs 3229 ms under four-worker contention. Automatic median overhead was
+3.38 ms idle and 4.19 ms under load. These are single-machine observations.

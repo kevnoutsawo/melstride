@@ -59,10 +59,11 @@ impl DownloadManager {
         p.into()
     }
 
-    fn lock_path(&self, model: &ModelInfo) -> PathBuf {
-        let mut p = self.model_path(model).into_os_string();
-        p.push(".lock");
-        p.into()
+    /// Stable path outside the removable model directory.
+    pub fn lock_path(&self, model: &ModelInfo) -> PathBuf {
+        self.model_dir
+            .join(".locks")
+            .join(format!("{}.lock", model.id))
     }
 
     /// Take the model's advisory lock (`<file>.lock`, `flock`), so two
@@ -242,6 +243,7 @@ impl DownloadManager {
             }
             file.sync_all().map_err(io_err)?;
         }
+        drop(file); // Close before renaming or deleting on Windows.
 
         if let Some(expected) = &model.sha256 {
             let actual = hex::encode(hasher.finalize());
@@ -262,23 +264,17 @@ impl DownloadManager {
     /// Delete a downloaded model (and any partial download).
     pub fn delete(&self, model: &ModelInfo) -> Result<(), DownloadError> {
         let _lock = self.lock(model)?;
-        // ponytail: removing the lock file while holding it leaves a tiny
-        // window where a concurrent opener locks the old inode; harmless here
-        // because the only contender would be a pull that then starts fresh.
-        for path in [
-            self.model_path(model),
-            self.partial_path(model),
-            self.lock_path(model),
-        ] {
+        // Keep the zero-byte lock file stable across deletes and re-pulls.
+        // Removing a locked file can split contenders across different inodes.
+        for path in [self.model_path(model), self.partial_path(model)] {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err(e)),
             }
         }
-        // Remove the model's directory if empty
         if let Some(parent) = self.model_path(model).parent() {
-            let _ = fs::remove_dir(parent); // Ignore error if not empty
+            let _ = fs::remove_dir(parent); // Preserve any other files.
         }
         Ok(())
     }
