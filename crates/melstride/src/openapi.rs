@@ -81,7 +81,7 @@ pub fn document() -> Value {
             "title": "melstride",
             "version": env!("CARGO_PKG_VERSION"),
             "description": "Melstride engine daemon. OpenAI-compatible /v1, Ollama-style /api. Requests carrying a browser Origin outside [daemon] cors_origins, or a Host outside loopback/[daemon] allowed_hosts, get 403.",
-            "license": { "name": "MIT", "identifier": "MIT" }
+            "license": { "name": "Apache License 2.0", "identifier": env!("CARGO_PKG_LICENSE") }
         },
         "servers": [{ "url": "http://127.0.0.1:7342" }],
         "paths": {

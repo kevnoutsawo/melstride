@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 244" width="1120" height="244" role="img" aria-label="Melstride — Local-first speech inference">
+<defs>
+ <linearGradient id="ink"><stop stop-color="#081222"/><stop offset="1" stop-color="#132641"/></linearGradient>
+ <linearGradient id="s"><stop stop-color="#35e9c5"/><stop offset=".54" stop-color="#56d7ff"/><stop offset="1" stop-color="#a995ff"/></linearGradient>
+ <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#94bae0" opacity=".22"/></pattern>
+ <path id="signal" d="M460 122 C545 122 553 47 617 47 S705 222 770 222 S845 35 915 35 S1006 122 1121 122"/>
+ <g id="band" fill="none" stroke="url(#s)" stroke-width="1.6">
+  <use xlink:href="#signal"/><use xlink:href="#signal" transform="translate(0 7.32) scale(1 .94)"/>
+  <use xlink:href="#signal" transform="translate(0 14.64) scale(1 .88)"/>
+  <use xlink:href="#signal" transform="translate(0 21.96) scale(1 .82)"/>
+  <use xlink:href="#signal" transform="translate(0 29.28) scale(1 .76)"/>
+  <use xlink:href="#signal" transform="translate(0 36.6) scale(1 .7)"/>
+ </g>
+</defs>
+<rect width="1120" height="244" rx="18" fill="url(#ink)"/>
+<path fill="url(#dots)" d="M450 0h670v244H450z"/>
+<g font-family="DejaVu Sans,sans-serif"><text x="48" y="126" fill="#f3f8ff" font-size="69" font-weight="700" letter-spacing="-3">Melstride</text>
+<text x="52" y="173" fill="#78e9de" font-size="25">Local-first speech inference</text></g>
+<use xlink:href="#band"/><use xlink:href="#band" transform="translate(0 244) scale(1 -1)" opacity=".78"/>
+<use xlink:href="#band" transform="translate(0 48.8) scale(1 .6)" opacity=".5"/>
+<use xlink:href="#band" transform="translate(0 195.2) scale(1 -.6)" opacity=".5"/>
+</svg>

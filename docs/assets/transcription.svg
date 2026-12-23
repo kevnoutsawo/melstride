@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="312" viewBox="0 0 1120 312" role="img" aria-labelledby="title desc">
+<title id="title">Melstride transcription routes</title>
+<desc id="desc">WAV audio goes through Melstride to local Whisper or Parakeet by default. The HTTP server can optionally route to OpenAI. Both paths return text.</desc>
+<rect width="1120" height="312" rx="18" fill="#0a1526"/>
+<g stroke-linejoin="round" stroke-linecap="round" fill="none">
+<path stroke="#63efda" stroke-width="6" d="M46 130v10m14-21v32m14-43v54m14-41v28m14-50v72m14-56v40m14-30v20m14-36v52m14-37v22m14-16v10"/>
+<g stroke-width="3">
+<path stroke="#b6cfe6" d="M202 156h41m-10-10 10 10-10 10"/>
+<path stroke="#53dec6" d="M463 156h22q20 0 20-20V94q0-18 18-18h35m-10-10 10 10-10 10M850 76h28q18 0 18 18v42q0 20 20 20h15"/>
+<path stroke="#b9acff" stroke-dasharray="7 8" d="M463 156h22q20 0 20 20v42q0 18 18 18h35M850 236h28q18 0 18-18v-42q0-20 20-20h15"/>
+<path stroke="#b9acff" d="M548 226l10 10-10 10"/>
+<path stroke="#b6cfe6" d="M918 156h24m-10-10 10 10-10 10"/>
+</g>
+<rect x="261" y="97" width="202" height="118" rx="15" stroke="#425b76" fill="#12243a"/>
+<rect x="575" y="20" width="275" height="112" rx="15" stroke="#328c83" fill="#0d3039"/>
+<rect x="575" y="180" width="275" height="112" rx="15" stroke="#7566af" fill="#1d213e"/>
+<path stroke="#d3def4" stroke-width="6" d="M983 107h76m-76 24h76m-76 24h47"/>
+</g>
+<g font-family="DejaVu Sans,sans-serif" text-anchor="middle" fill="#eff6ff" font-size="22">
+<text x="109" y="208">WAV audio</text><text x="1021" y="208">Transcript</text>
+<text x="362" y="148" font-weight="bold" font-size="26">Melstride</text>
+<text x="362" y="182" fill="#b9cfe3" font-size="19">Rust · CLI · HTTP</text>
+<text x="712" y="63" fill="#65edd6" font-size="19" font-weight="bold">Local · Default</text>
+<text x="712" y="101">Whisper or Parakeet</text>
+<text x="712" y="223" fill="#c5b9ff" font-size="19" font-weight="bold">Cloud · Opt-in</text>
+<text x="712" y="261">OpenAI via HTTP</text>
+</g></svg>

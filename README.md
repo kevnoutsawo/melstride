@@ -1,32 +1,74 @@
-# Melstride
+# ![Melstride — Local-first speech inference](docs/assets/melstride.svg)
 
-Local speech inference for developers. Load an installed Whisper or Parakeet
-model from Rust, run it on a WAV file, or share a warm runner over HTTP.
-Each model runs in its own supervised process. The engine builds without
-Miril, Slint, microphone capture, or global keyboard hooks.
+**Melstride** turns speech into text on your own hardware. Embed it in Rust,
+transcribe a WAV file from the command line, or share a loaded model across
+applications through an OpenAI-compatible transcription endpoint.
 
-**Private developer build.** Linux CPU is the tested target. No stable release,
-hosted service or published crates yet. See [roadmap](docs/ROADMAP.md).
+Run Whisper or Parakeet offline after downloading the weights. The server
+defaults to local-only inference. To opt into cloud transcription, configure
+a provider key and choose a [routing policy](docs/API.md).
+
+[Quick start](#quick-start) · [Agent prompt](#integrate-with-a-coding-agent) · [Rust](#rust-library) · [HTTP](#local-http) · [API reference](docs/API.md) · [Roadmap](docs/ROADMAP.md)
+
+**Platform support** · Linux CPU builds have been tested. Windows and macOS
+testing is scheduled. Build from source during the developer preview.
 
 ## Quick start
 
-Install a current stable Rust toolchain, CMake, a C++ compiler, pkg-config,
-and Clang with libclang. From the workspace root on Linux:
+On Linux, install stable Rust, CMake, a C++ compiler, pkg-config, Clang
+with libclang, and Python 3. From the repository root, build the engine
+and its runner. The metadata command finds your Cargo output directory
+even if you use a shared build cache.
 
 ```sh
 cargo build --locked --release --workspace
-bin="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release"
+target="$(cargo metadata --no-deps --format-version 1 |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+bin="$target/release"
+```
+
+Download Whisper Tiny once. Replace `speech.wav` with a local recording.
+
+```sh
 "$bin/melstride" pull whisper:tiny
 "$bin/melstride" run whisper:tiny speech.wav
+```
+
+For repeated requests, start the local server and leave this terminal open.
+
+```sh
 "$bin/melstride" serve
 ```
 
-Keep `melstride-runner-transcribe` beside the executable. When embedding,
-place the runner beside the host executable or configure an absolute
-`[daemon] runner_dir` in `~/.config/melstride/config.toml`. Models live in
-`~/.local/share/melstride/models` by default on Linux. XDG overrides apply.
-Downloads are explicit. The two products have separate preferences and
-keychain entries. No legacy Miril data is moved on startup.
+![Melstride transcribes WAV audio locally with Whisper or Parakeet by default. The HTTP server can optionally route audio to OpenAI. Both paths return text.](docs/assets/transcription.svg)
+
+The Rust library and CLI run locally. The HTTP server also supports cloud
+transcription when you enable cloud routing and supply an OpenAI API key.
+
+Each model runs in its own supervised process. Keep
+`melstride-runner-transcribe` beside the executable or set `runner_dir`
+under `[daemon]` to an absolute directory in `~/.config/melstride/config.toml`.
+Linux stores models in `~/.local/share/melstride/models` by default.
+Both paths respect XDG overrides.
+
+## Integrate with a coding agent
+
+Start the server above, then paste this prompt into your agent from your app's repository.
+
+```text
+Add local WAV transcription to this project using Melstride.
+Inspect the app first and follow its existing HTTP and test conventions.
+Connect from the local backend to http://127.0.0.1:7342 by default.
+Make the base URL and model configurable. Default to whisper:tiny.
+Check GET /v1/models for the selected local model before sending audio.
+POST multipart/form-data to /v1/audio/transcriptions with fields
+file (WAV bytes and filename), model, and response_format=json.
+Return the response's text field. Handle timeouts, unavailable server,
+missing model and invalid audio with actionable errors.
+Never log audio or transcripts or silently fall back to a cloud service.
+Add mocked success and failure tests, run them, and show how to test
+with a local WAV file. Report any tests you could not run.
+```
 
 ## Rust library
 
@@ -53,7 +95,7 @@ curl --fail-with-body http://127.0.0.1:7342/v1/audio/transcriptions \
 ```
 
 The desktop listener is unauthenticated on loopback. Other local processes
-can reach it. Miril on Linux uses the per-user Unix socket at
+can reach it. Linux clients can also use the per-user Unix socket at
 `$XDG_RUNTIME_DIR/melstride/melstride.sock`. The separate server profile
 requires an explicit bind and `MELSTRIDE_API_KEY`. Use TLS termination before
 network access. See the [API reference](docs/API.md) for supported request
@@ -72,9 +114,19 @@ The real-model tests are opt-in. Inspect their fixtures before running.
 Use `melstride bench --model whisper:tiny --wav speech.wav -n 10` with the
 desktop daemon running to measure model and transport costs separately.
 
-## Credits
+## Credits and licensing
 
-Extracted from the MIT-licensed [Miril project](https://github.com/kevnoutsawo/miril).
-[MIT license](LICENSE) covers the code. Model weights have separate terms in the
-[model manifest](crates/melstride-models/manifest.toml). The Parakeet TDT 0.6B v3
-models are NVIDIA weights, converted by handy-computer, under CC BY 4.0.
+Melstride is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for retained copyright and attribution notices.
+
+Model weights are licensed separately. See the
+[model manifest](crates/melstride-models/manifest.toml) for each model’s terms.
+
+- [OpenAI Whisper](https://github.com/openai/whisper) uses
+  [GGML weights from whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp).
+- [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+  is available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  [Handy](https://github.com/handy-computer) converted and quantized the
+  [GGUF weights](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf).
+- [Handy's transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
+  powers local speech recognition.
