@@ -96,8 +96,36 @@ fn cpu_threads(hw: &HardwareProfile, manual: u32, available: u32) -> (u32, Optio
     (threads, tiny)
 }
 
-// Probe once before serving. A default build ships a placeholder binary.
-// Bound startup even if a configured runner is stale or broken.
+/// Check the optional chat binary on first demand only. A missing runner
+/// may be installed later, so only successful probes are cached.
+pub enum ChatAvailability {
+    Fixed(bool),
+    Probe {
+        dir: Option<PathBuf>,
+        ready: tokio::sync::OnceCell<()>,
+    },
+}
+
+impl ChatAvailability {
+    pub(crate) async fn available(&self) -> bool {
+        match self {
+            Self::Fixed(enabled) => *enabled,
+            Self::Probe { dir, ready } => ready
+                .get_or_try_init(|| async {
+                    let dir = dir.clone();
+                    tokio::task::spawn_blocking(move || has_local_chat(dir.as_deref()))
+                        .await
+                        .unwrap_or(false)
+                        .then_some(())
+                        .ok_or(())
+                })
+                .await
+                .is_ok(),
+        }
+    }
+}
+
+// Bound probe time even if a configured runner is stale or broken.
 fn has_local_chat(dir: Option<&Path>) -> bool {
     use std::process::{Command, Stdio};
     let Ok(bin) = crate::runner_process::runner_binary_path(dir, crate::runner::LLAMA_RUNNER_BIN)
@@ -203,9 +231,15 @@ fn build_state_with_stop(
         l => Some(l.to_string()),
     };
     let runner_opts = runner_spawn_options(config, &hw)?;
-    let local_chat_available = dc.routing.chat != RoutePolicy::Cloud
-        && runner_opts.backend != "vulkan"
-        && has_local_chat(runner_opts.runner_dir.as_deref());
+    let local_chat_available =
+        if dc.routing.chat == RoutePolicy::Cloud || runner_opts.backend == "vulkan" {
+            ChatAvailability::Fixed(false)
+        } else {
+            ChatAvailability::Probe {
+                dir: runner_opts.runner_dir.clone(),
+                ready: tokio::sync::OnceCell::new(),
+            }
+        };
     let scheduler = Scheduler::new(
         supervised_loader(language, runner_opts, stop),
         Arc::new(HardwareProfiler::available_ram_mb),
@@ -276,15 +310,14 @@ fn build_state_with_stop(
     }))
 }
 
-/// Preload `state.preferred_asr` in the background when enabled for the active
-/// profile and it resolves to a pulled runner model (docs/RUNNER.md D8, rule 3).
-/// Failures are logged, never fatal.
+/// Preload `state.preferred_asr` in the background only when explicitly enabled
+/// (`preload = true`, for both desktop and server profiles) and it resolves to
+/// a pulled runner model. Failures are logged, never fatal.
 pub fn spawn_preload(
     state: Arc<AppState>,
     preload_cfg: Option<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let enabled = preload_cfg.unwrap_or(state.profile == Profile::Desktop);
-    if !enabled || !state.routing.transcribe.allows(true) {
+    if preload_cfg != Some(true) || !state.routing.transcribe.allows(true) {
         return None;
     }
     let info = state.registry.resolve(&state.preferred_asr).ok()?;
@@ -452,6 +485,31 @@ mod tests {
         hw.p_cores = None;
         assert_eq!(super::cpu_threads(&hw, 0, 12), (10, None));
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chat_probe_is_lazy_retries_after_install_and_caches_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("melstride-lazy-chat-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let probe = ChatAvailability::Probe {
+            dir: Some(dir.clone()),
+            ready: tokio::sync::OnceCell::new(),
+        };
+        assert!(!probe.available().await);
+        let bin = dir.join(crate::runner::LLAMA_RUNNER_BIN);
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = "--probe-chat"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(probe.available().await);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(probe.available().await);
+    }
+
     #[test]
     fn unavailable_chat_runner_is_not_advertised() {
         assert!(!super::has_local_chat(Some(std::path::Path::new(

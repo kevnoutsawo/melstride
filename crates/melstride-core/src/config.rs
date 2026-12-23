@@ -296,19 +296,21 @@ pub struct DaemonConfig {
     pub runner_threads: u32,
     /// Compute backend for runners: `"auto"`, `"cpu"`, or `"vulkan"`.
     pub runner_backend: String,
-    /// Directory containing runner binaries. Empty = next to the `melstride` executable.
+    /// Directory containing runner binaries. Empty = managed runners, then executable directory.
     pub runner_dir: String,
     /// Preload `asr.model` at daemon start when it resolves to a pulled runner
-    /// model. Omitted (`None`) = `true` in desktop profile, `false` in server profile.
+    /// model. Opt-in: only explicit `true` preloads (in both desktop and server
+    /// profiles); omitted (`None`) or `false` skips startup preload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preload: Option<bool>,
     pub routing: RoutingConfig,
 }
 
 impl DaemonConfig {
-    /// Effective preload setting for the active deployment profile.
-    pub fn should_preload(&self, desktop: bool) -> bool {
-        self.preload.unwrap_or(desktop)
+    /// Preload is explicit opt-in (`preload = true`) for both desktop and
+    /// server profiles.
+    pub fn should_preload(&self, _desktop: bool) -> bool {
+        self.preload == Some(true)
     }
 }
 
@@ -427,10 +429,45 @@ mod tests {
         assert_eq!(from_file.daemon.runner_backend, def.runner_backend);
         assert_eq!(from_file.daemon.runner_dir, def.runner_dir);
         assert_eq!(from_file.daemon.preload, def.preload);
-        assert!(def.should_preload(true));
+        assert!(!def.should_preload(true));
         assert!(!def.should_preload(false));
         assert_eq!(from_file.daemon.routing.transcribe, def.routing.transcribe);
         assert_eq!(from_file.daemon.routing.chat, def.routing.chat);
+    }
+
+    #[test]
+    fn daemon_preload_requires_explicit_true_for_both_profiles() {
+        let omitted = MelstrideConfig::from_toml("[daemon]\n").expect("parse omitted");
+        assert_eq!(omitted.daemon.preload, None);
+        assert!(!omitted.daemon.should_preload(true));
+        assert!(!omitted.daemon.should_preload(false));
+        assert_eq!(omitted.daemon.keep_alive, "5m");
+        assert!(!omitted.to_toml().expect("serialize").contains("preload"));
+
+        let disabled =
+            MelstrideConfig::from_toml("[daemon]\npreload = false\n").expect("parse false");
+        assert_eq!(disabled.daemon.preload, Some(false));
+        assert!(!disabled.daemon.should_preload(true));
+        assert!(!disabled.daemon.should_preload(false));
+
+        let enabled = MelstrideConfig::from_toml("[daemon]\npreload = true\n").expect("parse true");
+        assert_eq!(enabled.daemon.preload, Some(true));
+        assert!(enabled.daemon.should_preload(true));
+        assert!(enabled.daemon.should_preload(false));
+        assert_eq!(enabled.daemon.keep_alive, "5m");
+
+        let roundtripped =
+            MelstrideConfig::from_toml(&enabled.to_toml().expect("serialize")).expect("reparse");
+        assert_eq!(roundtripped.daemon.preload, Some(true));
+        assert!(roundtripped.daemon.should_preload(true));
+        assert!(roundtripped.daemon.should_preload(false));
+
+        let existing = "[daemon]\n# opt-in startup preload\npreload = true\n";
+        let merged = enabled.merge_into(existing).expect("merge");
+        assert!(
+            merged.contains("# opt-in startup preload\npreload = true"),
+            "{merged}"
+        );
     }
 
     #[test]

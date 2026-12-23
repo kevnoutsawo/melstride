@@ -1,0 +1,88 @@
+# Optional inference backends
+
+Build the engine with `cargo build --locked --release`. The default build
+produces the Rust library and CLI without compiling inference runners.
+Use `melstride backend list` to see runner paths and executable sizes. A
+file listing confirms presence only. Model weights are separate.
+
+| CLI request | Runner | Additional files |
+| --- | --- | --- |
+| `pull whisper:tiny`, `pull parakeet:0.6b-v3`, `run` | transcribe | Model weights |
+| `pull` for a GGUF chat model | llama | Model weights |
+| `vad` | onnx | Silero graph and ONNX Runtime library |
+
+## Choose how to supply runners
+
+For source builds, build only the runners you want alongside the engine.
+The following commands are independent.
+
+```sh
+cargo build --locked --release -p melstride-runner-transcribe
+cargo build --locked --release -p melstride-runner-llama --features llama-cpp
+cargo build --locked --release -p melstride-runner-onnx --features onnx
+```
+
+The CLI reads package locations, sizes and SHA-256 digests compiled into the
+engine from [backends.json](../crates/melstride/backends.json). This preview
+has no published runner packages yet. Source builds work today.
+
+To override the embedded list, set `MELSTRIDE_BACKEND_CATALOG` to the absolute path
+of a trusted local JSON file. Treat this file as executable code. It authorizes
+which native binaries the CLI may install. The SHA-256 values protect against
+damaged or substituted downloads only when the catalog itself is trusted.
+The CLI never downloads a replacement catalog.
+
+### Example for Linux x86-64
+
+This example uses a transcription runner you built or obtained from a trusted
+source. Run it in the directory containing that runner.
+
+```sh
+export MELSTRIDE_BACKEND_CATALOG="$PWD/backends.json"
+python3 - <<'PY'
+from pathlib import Path
+import hashlib, json, os
+
+runner = Path("melstride-runner-transcribe").resolve()
+package = {
+    "source": str(runner),
+    "bytes": runner.stat().st_size,
+    "sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
+}
+catalog = {"engine": "0.1.0", "os": "linux", "arch": "x86_64",
+           "runners": {"transcribe": package}}
+Path(os.environ["MELSTRIDE_BACKEND_CATALOG"]).write_text(json.dumps(catalog))
+PY
+melstride backend install transcribe
+melstride backend list
+```
+
+Use the engine version, OS and architecture from `melstride backend list`.
+Each package source must be an absolute file path or a direct HTTPS URL
+without redirects. Supply the raw binary, up to 1 GiB. The optional keys
+`llama` and `onnx` use the same format. For managed [voice detection](VAD.md),
+also specify `onnxruntime` with the native runtime library or use
+`--runtime PATH` to supply your own.
+
+With the catalog enabled, CLI `pull`, `run` and `vad` install a missing
+runner before use. To provision ahead of time use `backend install NAME`.
+Installs use a per-file lock, verify size and digest, then rename into place.
+A different existing managed executable is preserved. Cached files work
+without the catalog or network. Each file activates independently.
+
+Without a matching catalog, `pull` downloads only model weights. HTTP requests and
+Rust library calls never install executables. For a daemon on another machine,
+provision runners on that machine before sending inference requests.
+
+## Locations and memory
+
+An explicit `[daemon] runner_dir` overrides managed lookup for transcription
+and chat. Otherwise Melstride checks its platform data directory under
+`melstride/runners/<engine>/<os>-<arch>/`, then the executable directory.
+Runner discovery never searches PATH.
+
+Both profiles start with transcription preload off. Set `preload = true`
+under `[daemon]` to warm the preferred model at startup. After use, the
+daemon keeps models warm for five minutes by default. Set `keep_alive = "0"`
+to release them after each request. Embedded Rust callers control lifetime
+by dropping their session handles.

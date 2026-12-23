@@ -333,15 +333,15 @@ max_upload_mb = 25
 memory_reserve_mb = 1024  # RAM kept free for the rest of the system
 runner_threads = 0        # 0 = auto (available cores and model-specific tuning)
 runner_backend = "auto"   # auto | cpu | vulkan
-runner_dir = ""           # empty = next to the melstride executable (never PATH)
-# preload = true          # omitted = true in desktop profile, false in server profile
+runner_dir = ""           # empty = managed runner, then executable directory (never PATH)
+# preload = true          # off by default in both profiles
 
 [daemon.routing]          # per capability: local_only | prefer_local | cloud
 transcribe = "local_only"
 chat = "local_only"
 ```
 
-When `preload` is enabled (desktop profile default) and `[asr] model` resolves to a
+When `preload` is explicitly enabled and `[asr] model` resolves to a
 pulled runner model, `melstride` loads and warms it up in the background at startup with
 dictation priority so the first request pays `load = 0 ms`.
 

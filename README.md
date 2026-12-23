@@ -1,6 +1,6 @@
 # ![Melstride — Local-first audio inference](docs/assets/melstride.svg)
 
-**Melstride** is a local-first audio inference engine. Today it transcribes speech on your own hardware. Embed it in Rust,
+**Melstride** is a local-first audio inference engine. Transcribe audio or [detect speech](docs/VAD.md) on your own hardware. Embed it in Rust,
 transcribe a WAV file from the command line, or share a loaded model across
 applications through an OpenAI-compatible transcription endpoint.
 
@@ -15,13 +15,16 @@ testing is scheduled. Build from source during the developer preview.
 
 ## Quick start
 
-On Linux, install stable Rust, CMake, a C++ compiler, pkg-config, Clang
+A plain `cargo build --locked --release` builds only Melstride. Add the runners
+you use. See [on-demand installation](docs/BACKENDS.md) for managed runners.
+
+For local transcription on Linux, install stable Rust, CMake, a C++ compiler, pkg-config, Clang
 with libclang, and Python 3. From the repository root, build the engine
 and its runner. The metadata command finds your Cargo output directory
 even if you use a shared build cache.
 
 ```sh
-cargo build --locked --release --workspace
+cargo build --locked --release -p melstride -p melstride-runner-transcribe
 target="$(cargo metadata --no-deps --format-version 1 |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 bin="$target/release"
@@ -45,7 +48,7 @@ For repeated requests, start the local server and leave this terminal open.
 The Rust library and CLI run locally. The HTTP server also supports cloud
 transcription when you enable cloud routing and supply an OpenAI API key.
 
-Each model runs in its own supervised process. Keep
+Each local model runs in its own supervised process. For source builds, keep
 `melstride-runner-transcribe` beside the executable or set `runner_dir`
 under `[daemon]` to an absolute directory in `~/.config/melstride/config.toml`.
 Linux stores models in `~/.local/share/melstride/models` by default.

@@ -8,8 +8,10 @@ members = [
     "crates/melstride-models",
     "crates/melstride",
     "crates/melstride-runner-llama",
+    "crates/melstride-runner-onnx",
     "crates/melstride-runner-transcribe",
 ]
+default-members = ["crates/melstride"]
 
 [workspace.package]
 version = "0.1.0"

@@ -25,9 +25,38 @@ jobs:
           components: rustfmt, clippy
       - run: cmake --version
       - run: cargo fmt --all -- --check
+      - name: Verify minimal default dependency tree
+        shell: bash
+        run: |
+          deps="$(cargo tree --locked --edges normal --prefix none --format '{p}')"
+          grep -qE '^melstride ' <<< "$deps"
+          if grep -E '^(melstride-runner-|transcribe-cpp|llama-cpp|ort([[:space:]-])|onnx)' <<< "$deps"; then
+            echo "Minimal default dependency tree includes native runner or inference lib" >&2
+            exit 1
+          fi
+      - name: Build minimal default binary
+        shell: bash
+        run: |
+          debug_dir="${CARGO_TARGET_DIR:-target}/debug"
+          ext=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            ext=".exe"
+          fi
+          cargo build --locked
+          test -f "${debug_dir}/melstride${ext}"
+          if compgen -G "$debug_dir/melstride-runner-*" >/dev/null; then
+            echo "Unexpected inference runner in default build" >&2
+            exit 1
+          fi
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build optional ONNX Runtime runner
+        run: cargo build --locked -p melstride-runner-onnx --features onnx
+      - name: Test optional ONNX Runtime runner
+        run: cargo test --locked -p melstride-runner-onnx --features onnx
+      - name: Lint optional ONNX Runtime runner
+        run: cargo clippy --locked -p melstride-runner-onnx --all-targets --features onnx -- -D warnings
       - name: Check optional llama.cpp runner
         if: runner.os == 'Linux'
         run: |

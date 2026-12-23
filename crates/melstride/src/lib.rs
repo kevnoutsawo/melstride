@@ -8,8 +8,10 @@
 //! chat uses the optional llama.cpp runner or the configured polish backend.
 
 mod local;
+mod vad;
 pub use local::LocalTranscriber;
 pub use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};
+pub use vad::LocalVad;
 
 pub mod api;
 pub mod openapi;
@@ -55,7 +57,7 @@ pub struct AppState {
     pub routing: RoutingConfig,
     /// Transcription model tried first for default requests (`asr.model`).
     pub preferred_asr: String,
-    pub local_chat_available: bool,
+    pub local_chat_available: serve::ChatAvailability,
     /// Remote transcription, present only when routing may use the cloud.
     pub cloud_asr: Option<Arc<dyn Transcribe>>,
     /// Chat provider served as [`POLISH_MODEL`].

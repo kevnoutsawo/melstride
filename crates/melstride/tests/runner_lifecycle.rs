@@ -108,7 +108,7 @@ fn build_fixture(
         hw: HardwareProfile::default(),
         scheduler: Scheduler::new(loader, mem_probe, 0, keep_alive, parallel),
         routing: RoutingConfig::default(),
-        local_chat_available: true,
+        local_chat_available: melstride::serve::ChatAvailability::Fixed(true),
         preferred_asr: models.first().copied().unwrap_or("parakeet:0.6b-v3").into(),
         cloud_asr: None,
         chat: None,
@@ -639,7 +639,8 @@ async fn protocol_mismatch_and_missing_binary_return_500_with_actionable_errors(
 }
 
 #[tokio::test]
-async fn desktop_profile_preloads_runner_for_zero_load_ms_and_server_skips_by_default() {
+async fn preload_requires_explicit_true_for_both_profiles_and_preserves_zero_load_ms() {
+    // Desktop profile skips preload when omitted or false, and preloads on explicit true.
     let f_desk = build_fixture(
         "preload-desktop",
         &["parakeet:0.6b-v3"],
@@ -649,7 +650,12 @@ async fn desktop_profile_preloads_runner_for_zero_load_ms_and_server_skips_by_de
         1,
         Profile::Desktop,
     );
-    let handle = spawn_preload(f_desk.state.clone(), None).expect("desktop should preload");
+    assert!(spawn_preload(f_desk.state.clone(), None).is_none());
+    assert!(spawn_preload(f_desk.state.clone(), Some(false)).is_none());
+    assert!(f_desk.state.scheduler.resident().is_empty());
+
+    let handle = spawn_preload(f_desk.state.clone(), Some(true))
+        .expect("explicit preload=true should preload in desktop profile");
     handle.await.unwrap();
 
     // Runner is already warm: first request pays zero load time.
@@ -662,10 +668,10 @@ async fn desktop_profile_preloads_runner_for_zero_load_ms_and_server_skips_by_de
     let load_ms = parse_stage_ms(headers["server-timing"].to_str().unwrap(), "load").unwrap();
     assert!(
         load_ms < 5.0,
-        "expected resident load ~0 ms after preload, got {load_ms:.2} ms"
+        "expected resident load ~0 ms after desktop preload, got {load_ms:.2} ms"
     );
 
-    // Server profile skips preload when `preload` is omitted.
+    // Server profile skips preload when omitted or false, and preloads on explicit true.
     let f_srv = build_fixture(
         "preload-server",
         &["parakeet:0.6b-v3"],
@@ -676,7 +682,16 @@ async fn desktop_profile_preloads_runner_for_zero_load_ms_and_server_skips_by_de
         Profile::Server,
     );
     assert!(spawn_preload(f_srv.state.clone(), None).is_none());
+    assert!(spawn_preload(f_srv.state.clone(), Some(false)).is_none());
     assert!(f_srv.state.scheduler.resident().is_empty());
+
+    let handle = spawn_preload(f_srv.state.clone(), Some(true))
+        .expect("explicit preload=true should preload in server profile");
+    handle.await.unwrap();
+
+    let loaded = f_srv.state.scheduler.resident();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].info.reference, "parakeet:0.6b-v3");
 
     // Preload failure (missing binary) is logged and non-fatal.
     let bad_opts = RunnerSpawnOptions {
@@ -737,8 +752,10 @@ async fn shared_lifecycle_covers_whisper_and_parakeet_dispatch_preload_language_
         Profile::Desktop,
     );
 
-    // Desktop preload works for Whisper (preferred_asr = whisper:small) and reuses the PID.
-    let preload = spawn_preload(f.state.clone(), None).expect("desktop should preload whisper");
+    // Omitted preload stays idle in desktop profile; explicit preload=true warms Whisper and reuses the PID.
+    assert!(spawn_preload(f.state.clone(), None).is_none());
+    let preload =
+        spawn_preload(f.state.clone(), Some(true)).expect("explicit preload should warm whisper");
     preload.await.unwrap();
     let (_, _, ps_pre) = send(&f.app, get_req("/api/ps")).await;
     let ps_pre: Value = serde_json::from_str(&ps_pre).unwrap();

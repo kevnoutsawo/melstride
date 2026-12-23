@@ -7,8 +7,8 @@ use std::path::Path;
 
 /// Holds one loaded model. Reuse across clips to avoid repeated startup.
 ///
-/// The runner is discovered next to the host executable, or in the absolute
-/// directory configured by `[daemon] runner_dir`. Models are installed explicitly
+/// An explicit `[daemon] runner_dir` takes precedence. Otherwise lookup checks
+/// managed runners, then the host executable directory. Models are installed explicitly
 /// with `melstride pull`. Requires a Tokio runtime with I/O and time enabled.
 ///
 /// ```no_run

@@ -22,7 +22,41 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
 - [ ] Validate runner availability before advertising downloaded chat models,
   repeat under contention, and verify cancellation and shutdown races.
 - [ ] Validate Windows and macOS builds and runner pipe isolation.
-- [ ] Follow with ONNX and cloud runners. Benchmark before changing defaults.
+- [x] Phase 4 slice 4. [Optional ONNX Runtime CPU runner](VAD.md) with
+  Silero v6 clip analysis via Rust and CLI. Real model verified on Linux.
+- [ ] Validate real ONNX inference on macOS and Windows. Add model registry
+  support and streaming VAD sessions before enabling automatic recording.
+- [ ] Follow with cloud runners. Benchmark before changing defaults.
+
+## Phase 4 requirement — minimal installation and on-demand backends
+
+The standard installation contains the engine alone. Every inference backend,
+accelerator, model and cloud integration is opt-in. A transcription-only user
+should never have to install ONNX Runtime or llama.cpp.
+
+- [x] Build the engine alone by default. The CI workflow checks dependencies
+  and output files before building the full workspace.
+- [ ] Verify packaged distributions on Linux, macOS and Windows.
+- [x] Start no inference processes at idle startup. Make preload explicit,
+  retain configurable idle eviction and support immediate unload.
+- [x] [Managed CLI installs](BACKENDS.md) from a trusted local catalog. Resolve
+  model runtimes, check OS, architecture, version, size and digest, then reuse
+  runners across models offline. HTTP inference cannot install executables.
+- [x] Read backend pins from the engine build or an explicit local catalog.
+  Keep file locks, size checks, SHA-256 verification and atomic activation.
+- [ ] For the first packaged target, add reviewed HTTPS release URLs, sizes
+  and SHA-256 digests to `crates/melstride/backends.json`. Use Melstride releases
+  for custom runners and official upstream releases for compatible libraries.
+  Verify a clean first pull and offline reuse before shipping that target.
+
+## Distribution backlog
+
+- Design a signed remote catalog when runners need updates independent of
+  engine releases. Cover key rotation, rollback and package retention then.
+- Report backend versions and dependent models. Support removal without
+  breaking active sessions, and test disk recovery and upgrades.
+
+These improvements do not block the first release.
 
 ## Release sequence
 

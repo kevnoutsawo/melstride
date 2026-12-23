@@ -89,12 +89,44 @@ pub enum ProcessStreamEvent {
     Err(RunnerError),
 }
 
-/// Resolve a runner binary next to `melstride`'s own executable, or inside
-/// `runner_dir` when set. Never consults `PATH` (D6).
+/// User-installed executables are isolated by engine version and host.
+pub fn managed_runner_dir() -> Result<PathBuf, MelstrideError> {
+    let dm = melstride_models::DownloadManager::with_default_dir()
+        .map_err(|e| MelstrideError::Model(e.to_string()))?;
+    let dir = dm
+        .model_dir()
+        .with_file_name("runners")
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(format!(
+            "{}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    if !dir.is_absolute() {
+        return Err(MelstrideError::Config(
+            "runner data directory must be absolute".into(),
+        ));
+    }
+    Ok(dir)
+}
+
+/// Resolve an explicit override, then a managed runner, then a sibling. Never search PATH.
 pub fn runner_binary_path(
     runner_dir: Option<&Path>,
     bin_name: &str,
 ) -> Result<PathBuf, MelstrideError> {
+    if runner_dir.is_none_or(|d| d.as_os_str().is_empty())
+        && matches!(
+            bin_name,
+            "melstride-runner-transcribe" | "melstride-runner-llama" | "melstride-runner-onnx"
+        )
+        && let Ok(root) = managed_runner_dir()
+    {
+        let path = root.join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
     let dir = match runner_dir.filter(|d| !d.as_os_str().is_empty()) {
         Some(d) => d.to_path_buf(),
         None => std::env::current_exe()
@@ -110,9 +142,14 @@ pub fn runner_binary_path(
     if candidate.is_file() {
         Ok(candidate)
     } else {
+        let features = match bin_name {
+            "melstride-runner-onnx" => " --features onnx",
+            "melstride-runner-llama" => " --features llama-cpp",
+            _ => "",
+        };
         Err(MelstrideError::Model(format!(
-            "runner binary not found at {} — build it with `cargo build --release -p {bin_name}` \
-             (or set [daemon] runner_dir in config.toml)",
+            "runner binary not found at {} — build it with `cargo build --release -p {bin_name}{features}` \
+             or install the matching managed backend",
             candidate.display()
         )))
     }

@@ -363,8 +363,8 @@ pt, ro, ru, sk, sl, es, sv, uk. `min_ram_mb` 1536 (Q8_0) and 1024 (Q4_K_M);
   better with fewer threads; the bench sweep in the Done list decides, and if
   the best count beats auto by more than 10% the auto rule changes.
 - `runner_backend = "auto"` (`auto | cpu | vulkan`).
-- `runner_dir = ""` (empty = next to the `mirild` executable).
-- `preload = true` in the desktop profile, false in the server profile: at
+- `runner_dir = ""` (empty = managed runner, then executable directory).
+- `preload = false` by default in both profiles. When enabled: at
   start, if `asr.model` resolves to a pulled runner model, acquire it in the
   background with dictation priority and the configured keep_alive. A failure
   is logged, not fatal.

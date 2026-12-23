@@ -1,11 +1,13 @@
-//! `melstride` CLI: `serve | pull | ls | ps | rm | run | bench`.
+//! `melstride` CLI: `serve | pull | ls | ps | rm | run | vad | bench`.
 //!
 //! `pull` and `rm` go through a running daemon when there is one (so it can
 //! track the pull and unload the model), and work offline otherwise.
 
+mod backend;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -32,6 +34,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage optional native runners
+    Backend {
+        #[command(subcommand)]
+        command: backend::Command,
+    },
     /// Run the daemon (default)
     Serve {
         #[arg(long, value_enum, default_value = "desktop")]
@@ -50,6 +57,18 @@ enum Cmd {
     Rm { model: String },
     /// Transcribe a WAV file with a pulled model (no daemon)
     Run { model: String, file: PathBuf },
+    /// Print per-frame speech probabilities for a WAV file (Silero VAD, CPU, no daemon)
+    Vad {
+        /// Silero VAD v6 ONNX model file
+        #[arg(long)]
+        model: PathBuf,
+        /// ONNX Runtime library (omit to use the managed runtime)
+        #[arg(long)]
+        runtime: Option<PathBuf>,
+        /// WAV file (any rate/channels; resampled to 16 kHz mono)
+        #[arg(long)]
+        wav: PathBuf,
+    },
     /// Time /v1/audio/transcriptions on a running daemon (p50/p90/p95)
     Bench {
         /// WAV file to upload (any rate/channels; resampled to 16 kHz mono)
@@ -87,11 +106,17 @@ fn main() {
         Cmd::Serve { profile, bind } => tokio::runtime::Runtime::new()
             .map_err(Into::into)
             .and_then(|rt| rt.block_on(melstride::serve::run(profile, bind))),
+        Cmd::Backend { command } => backend::command(command),
         Cmd::Pull { model } => pull(&model),
         Cmd::Ls => ls(),
         Cmd::Ps => ps(),
         Cmd::Rm { model } => rm(&model),
         Cmd::Run { model, file } => run(&model, &file),
+        Cmd::Vad {
+            model,
+            runtime,
+            wav,
+        } => vad(&model, runtime.as_deref(), &wav),
         Cmd::Bench { wav, runs, model } => bench(&wav, runs, &model),
     };
     if let Err(e) = result {
@@ -137,6 +162,7 @@ fn error_of(body: &str) -> String {
 fn pull(model: &str) -> Res {
     let registry = ModelRegistry::with_default_models();
     let info = registry.resolve(model)?;
+    backend::for_model(info.runtime)?;
     if daemon_up() {
         let resp = agent()
             .post(format!("{}/api/pull", base_url()))
@@ -316,6 +342,7 @@ fn run(model: &str, file: &std::path::Path) -> Res {
     if audio.is_empty() {
         return Err("audio file has no samples".into());
     }
+    backend::ensure(backend::Backend::Transcribe, false)?;
     let audio_secs = audio.duration_secs();
     let rt = tokio::runtime::Runtime::new()?;
     let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
@@ -341,6 +368,47 @@ fn run(model: &str, file: &std::path::Path) -> Res {
         );
     }
     Ok(())
+}
+
+fn vad(model: &Path, runtime: Option<&Path>, wav: &Path) -> Res {
+    let audio = melstride_audio::load_wav(wav)?;
+    backend::ensure(backend::Backend::Onnx, false)?;
+    let managed;
+    let runtime = match runtime {
+        Some(path) => path,
+        None => {
+            managed = backend::onnx_runtime()?;
+            &managed
+        }
+    };
+    let duration_samples = audio.samples.len();
+    let probabilities = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            melstride::LocalVad::load(model, runtime)
+                .await?
+                .analyze(audio)
+                .await
+        })?;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(
+        &mut out,
+        &VadReport {
+            frame_ms: 32,
+            duration_samples,
+            probabilities,
+        },
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct VadReport {
+    frame_ms: u32,
+    duration_samples: usize,
+    probabilities: Vec<f32>,
 }
 
 struct BenchSample {
@@ -592,6 +660,67 @@ fn bench(wav: &std::path::Path, runs: usize, model: &str) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vad_command_parses_required_paths() {
+        let cli = Cli::try_parse_from([
+            "melstride",
+            "vad",
+            "--model",
+            "silero_vad.onnx",
+            "--runtime",
+            "/opt/ort/libonnxruntime.so",
+            "--wav",
+            "speech.wav",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Vad {
+                model,
+                runtime,
+                wav,
+            }) => {
+                assert_eq!(model, PathBuf::from("silero_vad.onnx"));
+                assert_eq!(runtime, Some(PathBuf::from("/opt/ort/libonnxruntime.so")));
+                assert_eq!(wav, PathBuf::from("speech.wav"));
+            }
+            _ => panic!("expected vad subcommand"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["melstride", "vad", "--model", "vad.onnx", "--wav", "a.wav"])
+                .is_ok()
+        );
+        for missing in ["--model", "--wav"] {
+            let mut args = vec!["melstride", "vad"];
+            for flag in ["--model", "--runtime", "--wav"] {
+                if flag != missing {
+                    args.extend([flag, "x"]);
+                }
+            }
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{missing} must be required"
+            );
+        }
+        assert!(Cli::try_parse_from(["melstride", "vad", "x.wav"]).is_err());
+    }
+
+    #[test]
+    fn vad_report_is_compact_json() {
+        let out = serde_json::to_string(&VadReport {
+            frame_ms: 32,
+            duration_samples: 1000,
+            probabilities: vec![0.25, 0.5],
+        })
+        .unwrap();
+        assert!(!out.contains(char::is_whitespace), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"frame_ms": 32, "duration_samples": 1000, "probabilities": [0.25, 0.5]})
+        );
+    }
 
     #[test]
     fn bench_sample_parses_runner_and_whisper_headers() {

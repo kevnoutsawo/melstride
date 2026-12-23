@@ -206,15 +206,18 @@ fn transcribe_candidates(st: &AppState) -> Vec<ProviderDescriptor> {
 }
 
 /// Pulled GGUF chat models plus the configured `melstride-polish` provider.
-fn chat_candidates(st: &AppState) -> Vec<ProviderDescriptor> {
+async fn chat_candidates(st: &AppState, include_local: bool) -> Vec<ProviderDescriptor> {
     let mut out: Vec<ProviderDescriptor> = st
         .registry
         .by_kind(ModelKind::Polish)
         .into_iter()
-        .filter(|_| st.local_chat_available)
+        .filter(|_| include_local)
         .filter(|m| st.downloads.is_downloaded(m))
         .map(local_descriptor)
         .collect();
+    if !out.is_empty() && !st.local_chat_available.available().await {
+        out.clear();
+    }
     if let Some(c) = &st.chat {
         out.push(c.descriptor().clone());
     }
@@ -246,7 +249,7 @@ pub async fn list_models(State(st): St) -> Json<Value> {
             })
         })
         .collect();
-    for d in chat_candidates(&st) {
+    for d in chat_candidates(&st, true).await {
         data.push(json!({
             "id": d.id, "object": "model", "created": 0,
             "owned_by": if d.local { "melstride" } else { "remote" },
@@ -626,11 +629,14 @@ pub async fn chat_completions(
                 info.reference, info.reference
             )));
         }
-        Ok(_) if !st.local_chat_available && st.routing.chat != RoutePolicy::Cloud => {
+        Ok(_)
+            if st.routing.chat != RoutePolicy::Cloud
+                && !st.local_chat_available.available().await =>
+        {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "runner_unavailable",
-                "Install the CPU llama.cpp runner and restart Melstride",
+                "Install the CPU llama.cpp runner",
             ));
         }
         Ok(info) => (info.reference.clone(), Some(info)),
@@ -646,7 +652,7 @@ pub async fn chat_completions(
         }
     };
 
-    let candidates = chat_candidates(&st);
+    let candidates = chat_candidates(&st, local_info.is_some()).await;
     let chosen = route(
         &candidates,
         Some(requested.as_str()),
