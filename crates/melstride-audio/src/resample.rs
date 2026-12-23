@@ -38,7 +38,9 @@ pub fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32
 /// Convert stereo interleaved samples to mono by averaging channels.
 pub fn stereo_to_mono(samples: &[f32]) -> Vec<f32> {
     samples
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0] + pair[1]) * 0.5)
         .collect()
 }

@@ -217,8 +217,8 @@ pub(crate) async fn write_request_async<W: AsyncWrite + Unpin>(
             let mut buf = [0u8; 64 * 1024];
             for chunk in samples.chunks(buf.len() / 4) {
                 let out = &mut buf[..chunk.len() * 4];
-                for (dst, &sample) in out.chunks_exact_mut(4).zip(chunk) {
-                    dst.copy_from_slice(&sample.to_le_bytes());
+                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                    *dst = sample.to_le_bytes();
                 }
                 w.write_all(out).await?;
             }

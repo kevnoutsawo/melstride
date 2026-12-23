@@ -126,8 +126,8 @@ pub fn write_pcm(w: &mut impl Write, samples: &[f32]) -> Result<(), FrameError> 
     let mut buf = [0u8; 64 * 1024];
     for chunk in samples.chunks(buf.len() / 4) {
         let out = &mut buf[..chunk.len() * 4];
-        for (dst, &sample) in out.chunks_exact_mut(4).zip(chunk) {
-            dst.copy_from_slice(&sample.to_le_bytes());
+        for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = sample.to_le_bytes();
         }
         w.write_all(out)?;
     }
@@ -158,8 +158,8 @@ pub fn bytes_to_pcm(bytes: &[u8]) -> Result<Vec<f32>, FrameError> {
         return Err(FrameError::InvalidPcmLength(bytes.len()));
     }
     let mut samples = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in bytes.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(chunk));
     }
     Ok(samples)
 }

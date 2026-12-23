@@ -191,7 +191,9 @@ fn pull(model: &str) -> Res {
 }
 
 fn progress(done: u64, total: u64) {
-    let pct = if total > 0 { done * 100 / total } else { 0 };
+    let pct = (u128::from(done) * 100)
+        .checked_div(u128::from(total))
+        .unwrap_or_default();
     eprint!("\r{pct:>3}%  {} / {}   ", mb(done), mb(total));
     let _ = std::io::stderr().flush();
 }
