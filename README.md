@@ -43,6 +43,12 @@ For repeated requests, start the local server and leave this terminal open.
 "$bin/melstride" serve
 ```
 
+For MP3 and FLAC input, rebuild the CLI with
+`cargo build --locked --release --features formats` and pass a local
+`.mp3` or `.flac` file to `melstride run`. Compressed inputs have a 128 MiB
+and ten-minute limit. The default build, VAD, HTTP uploads and benchmarks
+use WAV. See [runner packaging and offline checks](docs/BACKENDS.md#stage-linux-runners).
+
 ![Melstride transcribes WAV audio locally with Whisper or Parakeet by default. The HTTP server can optionally route audio to OpenAI. Both paths return text.](docs/assets/transcription.svg)
 
 The Rust library and CLI run locally. The HTTP server also supports cloud

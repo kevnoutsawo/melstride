@@ -101,3 +101,45 @@ under `[daemon]` to warm the preferred model at startup. After use, the
 daemon keeps models warm for five minutes by default. Set `keep_alive = "0"`
 to release them after each request. Embedded Rust callers control lifetime
 by dropping their session handles.
+
+## Stage Linux runners
+
+On a GNU/Linux x86-64 build host with Bash, jq, Python 3.10+, readelf, ldd and the
+native build dependencies, choose one or more runners. Each gets its own
+release build with the required inference feature enabled. Use a new output
+directory each time. No step publishes files.
+
+```sh
+bash scripts/package.sh ./runners transcribe onnx llama
+python3 scripts/catalog.py ./runners > local-catalog.json
+export MELSTRIDE_BACKEND_CATALOG="$PWD/local-catalog.json"
+```
+
+The generated array pins each file by size and SHA-256 for the current
+workspace version. Local paths only work on machines with those files.
+The ONNX library and model weights are separate. Supply a local runtime
+with `--runtime` or add a reviewed `onnxruntime` entry.
+
+Check first use with a local copy of Whisper Tiny weights and a speech clip.
+The test copies the engine away from any sibling runners, uses temporary
+data directories, then removes its catalog and source packages and compares
+the second transcript and installed file with the first.
+
+```sh
+python3 scripts/smoke.py /path/to/melstride ./runners /path/to/ggml-tiny.bin speech.wav
+```
+
+For release preparation, pass `--base-url` with the trusted HTTPS directory
+containing those exact binaries. Review the output before adding it to
+`crates/melstride/backends.json`. Never commit local paths. Validate native
+dependencies, CPU instructions and licenses on your target before shipping.
+A successful ldd check only establishes library availability on the build host.
+
+Set `MAX_GLIBC=2.35` when staging to reject binaries requiring a newer glibc.
+The [candidate workflow](../.github/workflows/packages.yml) builds on Ubuntu
+22.04 and checks startup. This checks direct glibc requirements only. Verify
+other libraries such as libstdc++ and libgomp on the intended host too.
+
+The workflow stores review artifacts for 14 days in GitHub Actions. Its
+catalog uses proposed release URLs. It does not create those releases or
+modify the embedded catalog. Verify each URL and digest before embedding.

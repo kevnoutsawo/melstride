@@ -31,3 +31,6 @@ ureq = { version = "3", features = ["json"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 hound = "3.5"
+
+[features]
+formats = ["melstride-audio/formats"]

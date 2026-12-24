@@ -23,10 +23,11 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use melstride_core::capability::ChatMessage;
+#[cfg(debug_assertions)]
+use melstride_core::runner::{ChatDone, ChatRunnerTimings, PROTOCOL_VERSION};
 use melstride_core::runner::{
-    ChatDone, ChatRunnerResponse, ChatRunnerTimings, FrameError, FrameKind, FramePipe,
-    PROTOCOL_VERSION, ReadyMessage, ReadyOk, RunnerError, RunnerErrorKind, RunnerRequest,
-    claim_frame_pipe, read_frame, write_json,
+    ChatRunnerResponse, FrameError, FrameKind, FramePipe, ReadyMessage, ReadyOk, RunnerError,
+    RunnerErrorKind, RunnerRequest, claim_frame_pipe, read_frame, write_json,
 };
 
 const DEFAULT_CTX_SIZE: u32 = 4096;

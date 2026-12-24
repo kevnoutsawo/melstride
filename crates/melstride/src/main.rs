@@ -56,6 +56,10 @@ enum Cmd {
     /// Delete a pulled model
     Rm { model: String },
     /// Transcribe a WAV file with a pulled model (no daemon)
+    #[cfg_attr(
+        feature = "formats",
+        command(about = "Transcribe WAV, MP3 or FLAC with a pulled model (no daemon)")
+    )]
     Run { model: String, file: PathBuf },
     /// Print per-frame speech probabilities for a WAV file (Silero VAD, CPU, no daemon)
     Vad {
@@ -371,9 +375,32 @@ fn require_local_model(model: &str) -> Res {
     Ok(())
 }
 
+fn load_input(
+    file: &std::path::Path,
+) -> Result<melstride_core::AudioBuffer, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(feature = "formats")]
+    if file
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("mp3") || x.eq_ignore_ascii_case("flac"))
+    {
+        use std::io::Read;
+        const LIMIT: u64 = 128 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("compressed file exceeds 128 MiB".into());
+        }
+        return Ok(melstride_audio::decode_compressed(bytes)?);
+    }
+    Ok(melstride_audio::load_wav(file)?)
+}
+
 fn run(model: &str, file: &std::path::Path) -> Res {
     require_local_model(model)?;
-    let audio = melstride_audio::load_wav(file)?;
+    let audio = load_input(file)?;
     require_audio(&audio)?;
     backend::ensure(backend::Backend::Transcribe, backend::Mode::Inference)?;
     let audio_secs = audio.duration_secs();

@@ -50,11 +50,13 @@ pub fn to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
     if channels == 1 {
         return samples.to_vec();
     }
-    let ch = channels as usize;
+    mono_frames(samples, channels as usize).collect()
+}
+
+pub(crate) fn mono_frames(samples: &[f32], ch: usize) -> impl Iterator<Item = f32> + '_ {
     samples
         .chunks_exact(ch)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
+        .map(move |frame| frame.iter().sum::<f32>() / ch as f32)
 }
 
 #[cfg(test)]

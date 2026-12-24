@@ -1,0 +1,61 @@
+name: Candidate packages
+
+# Builds runner candidates for review. Publishes nothing and uses no secrets.
+# Artifacts inherit repository visibility: on a public repository, any
+# signed-in GitHub user can download them.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/packages.yml'
+      - 'scripts/package.sh'
+      - 'scripts/catalog.py'
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 GNU
+    # Build on the intended glibc 2.35 baseline.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake jq libclang-dev pkg-config
+      - name: Build runners
+        run: MAX_GLIBC=2.35 bash scripts/package.sh runners transcribe llama onnx
+      - name: Check runner startup on the build host
+        run: |
+          runners/melstride-runner-transcribe --help
+          runners/melstride-runner-llama --help
+          # ONNX reports startup errors over its protocol, without a help flag.
+          if runners/melstride-runner-onnx </dev/null >response.bin 2>startup.log; then
+            exit 1
+          fi
+          grep -F 'missing required argument --model' startup.log
+      - name: Generate candidate catalog
+        run: |
+          python3 scripts/catalog.py runners \
+            --base-url "https://github.com/kevnoutsawo/melstride/releases/download/candidate-${GITHUB_SHA}" \
+            > catalog.json
+          jq -e . catalog.json >/dev/null
+      - name: Generate checksums
+        run: sha256sum runners/* catalog.json > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: melstride-runners-linux-x86_64-${{ github.sha }}
+          path: |
+            runners/
+            catalog.json
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

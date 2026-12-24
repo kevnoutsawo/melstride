@@ -30,7 +30,7 @@ jobs:
         run: |
           deps="$(cargo tree --locked --edges normal --prefix none --format '{p}')"
           grep -qE '^melstride ' <<< "$deps"
-          if grep -E '^(melstride-runner-|transcribe-cpp|llama-cpp|ort([[:space:]-])|onnx)' <<< "$deps"; then
+          if grep -E '^(symphonia|melstride-runner-|transcribe-cpp|llama-cpp|ort([[:space:]-])|onnx)' <<< "$deps"; then
             echo "Minimal default dependency tree includes native runner or inference lib" >&2
             exit 1
           fi
@@ -51,6 +51,16 @@ jobs:
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test optional MP3 and FLAC decoding
+        run: cargo test --locked -p melstride-audio -p melstride --features formats --lib --bins
+      - name: Lint optional audio formats
+        run: cargo clippy --locked -p melstride-audio -p melstride --features formats --all-targets -- -D warnings
+      - name: Check Linux catalog generator and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/package.sh
+          python3 -B -m unittest discover -s scripts
+          python3 scripts/smoke.py --help
       - name: Build optional ONNX Runtime runner
         run: cargo build --locked -p melstride-runner-onnx --features onnx
       - name: Test optional ONNX Runtime runner

@@ -36,6 +36,7 @@ should never have to install ONNX Runtime or llama.cpp.
 
 - [x] Build the engine alone by default. The CI workflow checks dependencies
   and output files before building the full workspace.
+- [x] Add [Linux x86-64 staging, catalog generation and offline checks](BACKENDS.md#stage-linux-runners).
 - [ ] Verify packaged distributions on Linux, macOS and Windows.
 - [x] Start no inference processes at idle startup. Make preload explicit,
   retain configurable idle eviction and support immediate unload.
@@ -60,7 +61,7 @@ These improvements do not block the first release.
 
 ## Release sequence
 
-5. Linux x86-64 alpha. Validate WAV normalization, add common input formats,
+5. Linux x86-64 alpha. Validate WAV normalization, extend optional MP3/FLAC decoding beyond CLI transcription,
    benchmark CPU and Vulkan, finish package and native license review, verify a
    clean installation and SDK examples. Add speech generation only after voice
    permissions, watermarking and the generation safety checks are in place.
