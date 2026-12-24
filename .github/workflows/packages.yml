@@ -30,13 +30,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang cmake jq libclang-dev pkg-config
+          sudo apt-get install -y --no-install-recommends build-essential gcc-12 g++-12 clang cmake jq libclang-dev pkg-config
       - name: Build runners
-        # Changed CPU flags rerun the native transcribe CMake build, so the second
-        # call produces a separate v3 binary after the baseline one is staged.
         run: |
           export MAX_GLIBC=2.35
-          TRANSCRIBE_CPU=baseline bash scripts/package.sh runners transcribe llama onnx
+          # Use Jammy's newer native compiler only for transcription.
+          # Keep both variants on the same sysroot and glibc ceiling.
+          bash scripts/package.sh runners llama onnx
+          export CC=gcc-12 CXX=g++-12
+          "$CXX" --version
+          TRANSCRIBE_CPU=baseline bash scripts/package.sh "$RUNNER_TEMP/runners-base" transcribe
+          mv "$RUNNER_TEMP/runners-base/melstride-runner-transcribe" runners/
           TRANSCRIBE_CPU=x86-64-v3 bash scripts/package.sh "$RUNNER_TEMP/runners-v3" transcribe
           mv "$RUNNER_TEMP/runners-v3/melstride-runner-transcribe" runners/melstride-runner-transcribe-x86-64-v3
       - name: Reject AVX512 instructions
