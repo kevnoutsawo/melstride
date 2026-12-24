@@ -28,6 +28,31 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
   support and streaming VAD sessions before enabling automatic recording.
 - [ ] Follow with cloud runners. Benchmark before changing defaults.
 
+## Phase 4 milestone — inference optimization
+
+Follow the [optimization protocol](PERFORMANCE.md). Measure every runner on representative
+hardware. Start with CPU transcription. Preserve a minimal default install,
+offline use, manual overrides and lazy loading.
+
+- [x] Compare GCC 11, GCC 13 and Clang on the same Linux CPU with
+  matched inputs, instruction sets, thread counts and Rust toolchain.
+- [x] Evaluate GGML link-time optimization, profile-guided optimization
+  and native CPU tuning. Keep native builds local and PGO experimental.
+- [x] Add opt-in thread calibration for one CPU and model at a time.
+  Preserve explicit settings and skip tuning on startup.
+- [x] Select compatible Linux x86-64 CPU variants before download and
+  provide a baseline package. Reject prebuilt overrides during packaging.
+- [x] Read PCM directly into the sample buffer and measure transfer time
+  and peak memory with warm runners.
+- [x] Add matched-report regression checks and informational CI timing.
+- [ ] Reproduce the [first measurements](PERFORMANCE.md#first-cpu-measurements)
+  on a second machine. Investigate Parakeet tail latency and its 5.41 ms
+  overhead result. Require T1 warm medians within 1 ms for IPC and 5 ms
+  for total non-model work. Track p95, cold load, peak RSS and accuracy
+  on repeatable hardware before changing defaults.
+- [ ] Test both packages across supported CPUs, including a physical CPU
+  without AVX2. Add accelerator variants after device and driver validation.
+
 ## Phase 4 requirement — minimal installation and on-demand backends
 
 The standard installation contains the engine alone. Every inference backend,
@@ -92,8 +117,9 @@ in `crates/melstride-models/manifest.toml`); below it the model is shown as "slo
 Unified memory counts at a quarter of total RAM so 16/32/64 GB line up with
 the 4/8/16 GB VRAM steps (the OS and apps share that pool). Thresholds carry
 a little slack (7000 MiB for "8 GB") because firmware reserves part of RAM.
-Tiers measure memory and ISA, not CPU speed (an 8 GB Raspberry Pi 4 counts as
-T1); the auto-tune sweep (Phase 9) corrects for that per fingerprint.
+Tiers estimate memory and instruction support. An 8 GB Raspberry Pi 4
+can qualify for T1. Phase 4 measures CPU speed with explicit per-model
+thread calibration. Phase 9 extends tuning to accelerator and server workloads.
 Budgets above are set for T1, the most common machine and the one we must
 not leave behind.
 

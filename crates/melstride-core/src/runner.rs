@@ -165,9 +165,13 @@ pub fn bytes_to_pcm(bytes: &[u8]) -> Result<Vec<f32>, FrameError> {
     Ok(samples)
 }
 
-/// Read the next frame from `r`. Returns `Ok(None)` on a clean EOF at a frame
-/// boundary, and `Err(FrameError::UnexpectedEof)` on a truncated frame.
-pub fn read_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<u8>)>, FrameError> {
+/// Read and validate the next frame prefix from `r`, leaving the payload unread.
+/// Returns `Ok(None)` on a clean EOF at a frame boundary, and
+/// `Err(FrameError::UnexpectedEof)` on a truncated prefix.
+///
+/// The caller must consume exactly the returned number of payload bytes before
+/// reading another frame.
+pub fn read_frame_header(r: &mut impl Read) -> Result<Option<(FrameKind, usize)>, FrameError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     let mut got = 0;
     while got < header.len() {
@@ -184,7 +188,15 @@ pub fn read_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<u8>)>, Fra
             Err(e) => return Err(FrameError::Io(e)),
         }
     }
-    let (kind, len) = decode_header(header)?;
+    decode_header(header).map(Some)
+}
+
+/// Read the next frame from `r`. Returns `Ok(None)` on a clean EOF at a frame
+/// boundary, and `Err(FrameError::UnexpectedEof)` on a truncated frame.
+pub fn read_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<u8>)>, FrameError> {
+    let Some((kind, len)) = read_frame_header(r)? else {
+        return Ok(None);
+    };
     let mut payload = vec![0u8; len];
     if let Err(e) = r.read_exact(&mut payload) {
         return Err(if e.kind() == ErrorKind::UnexpectedEof {

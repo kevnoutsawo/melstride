@@ -209,8 +209,60 @@ fn provision(key: &str, target: &Path, mode: Mode) -> Res {
     install_from_catalog(catalog()?.as_ref(), key, target, mode)
 }
 
+/// Highest optimized x86-64 psABI level usable here (4 or 3), or 0 for none.
+///
+/// std's AVX and AVX-512 checks include OSXSAVE and the XCR0 state enabled by the OS.
+/// LAHF/SAHF has no stable detection name, but every AVX2 CPU provides it.
+#[cfg(target_arch = "x86_64")]
+fn x86_64_level() -> u8 {
+    let v3 = is_x86_feature_detected!("sse3")
+        && is_x86_feature_detected!("ssse3")
+        && is_x86_feature_detected!("sse4.1")
+        && is_x86_feature_detected!("sse4.2")
+        && is_x86_feature_detected!("popcnt")
+        && is_x86_feature_detected!("cmpxchg16b")
+        && is_x86_feature_detected!("avx")
+        && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("f16c")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("movbe");
+    let v4 = v3
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512cd")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("avx512vl");
+    match (v4, v3) {
+        (true, _) => 4,
+        (_, true) => 3,
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn x86_64_level() -> u8 {
+    0
+}
+
+/// Prefer the best optimized transcribe package the CPU supports, then the plain key.
+fn select_package<'a>(
+    runners: &'a BTreeMap<String, Package>,
+    key: &str,
+    level: u8,
+) -> Option<&'a Package> {
+    [(4, "transcribe-x86-64-v4"), (3, "transcribe-x86-64-v3")]
+        .into_iter()
+        .filter(|&(required, _)| key == "transcribe" && level >= required)
+        .find_map(|(_, variant)| runners.get(variant))
+        .or_else(|| runners.get(key))
+}
+
 fn install_from_catalog(catalog: Option<&Catalog>, key: &str, target: &Path, mode: Mode) -> Res {
-    let Some(package) = catalog.and_then(|c| c.runners.get(key)) else {
+    let Some(package) = catalog.and_then(|c| select_package(&c.runners, key, x86_64_level()))
+    else {
         if mode == Mode::Pull {
             return Ok(());
         }
@@ -411,6 +463,47 @@ mod tests {
             }
         }
         assert!(!f.target.exists());
+    }
+
+    #[test]
+    fn package_selection_prefers_best_supported_cpu_variant() {
+        const BASE: &str = "transcribe";
+        const V3: &str = "transcribe-x86-64-v3";
+        const V4: &str = "transcribe-x86-64-v4";
+        let pick = |keys: &[&str], key: &str, level: u8| {
+            let runners: BTreeMap<String, Package> = keys
+                .iter()
+                .map(|&k| {
+                    let pkg = Package {
+                        source: k.to_owned(),
+                        sha256: String::new(),
+                        bytes: 1,
+                    };
+                    (k.to_owned(), pkg)
+                })
+                .collect();
+            select_package(&runners, key, level).map(|p| p.source.clone())
+        };
+        let all = [BASE, V3, V4, "llama"];
+        let cases: [(&[&str], &str, u8, Option<&str>); 10] = [
+            (&all, BASE, 4, Some(V4)),
+            (&all, BASE, 3, Some(V3)),
+            (&all, BASE, 0, Some(BASE)),
+            (&[BASE, V3], BASE, 4, Some(V3)),
+            (&[BASE, V4], BASE, 3, Some(BASE)),
+            (&[BASE], BASE, 4, Some(BASE)),
+            (&[V3, V4], BASE, 0, None),
+            (&[V4], BASE, 3, None),
+            (&all, "llama", 4, Some("llama")),
+            (&[BASE, V3, V4], "llama", 4, None),
+        ];
+        for (keys, key, level, expected) in cases {
+            assert_eq!(
+                pick(keys, key, level).as_deref(),
+                expected,
+                "{keys:?} {key} level {level}"
+            );
+        }
     }
 
     #[test]

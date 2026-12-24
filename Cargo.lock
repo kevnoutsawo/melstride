@@ -1487,6 +1487,7 @@ dependencies = [
 name = "melstride-runner-transcribe"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "clap",
  "libc",
  "melstride-core",

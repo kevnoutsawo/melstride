@@ -29,7 +29,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// `runtime` field (`transcribe.cpp` via `melstride-runner-transcribe`, `llama.cpp`
 /// via `melstride-runner-llama`; legacy `whisper.cpp` fails explicitly).
 pub fn model_loader(language: Option<String>, runner_opts: RunnerSpawnOptions) -> Loader {
-    supervised_loader(language, runner_opts, None)
+    supervised_loader(language, runner_opts, None, false)
 }
 
 async fn during_startup<T>(
@@ -50,11 +50,13 @@ fn supervised_loader(
     language: Option<String>,
     runner_opts: RunnerSpawnOptions,
     stop: Option<watch::Receiver<bool>>,
+    automatic: bool,
 ) -> Loader {
-    let transcribe_opts = runner_opts.clone();
     let chat_opts = runner_opts;
     Arc::new(move |info: &ModelInfo, path: &Path| match info.runtime {
         ModelRuntime::TranscribeCpp => {
+            let mut transcribe_opts = chat_opts.clone();
+            crate::thread_profile::apply(&mut transcribe_opts, path, automatic);
             // The scheduler runs `Loader` on Tokio's blocking pool, so we drive
             // the async runner spawn + handshake on the current runtime handle
             // without changing the synchronous `Loader` trait shape.
@@ -241,7 +243,7 @@ fn build_state_with_stop(
             }
         };
     let scheduler = Scheduler::new(
-        supervised_loader(language, runner_opts, stop),
+        supervised_loader(language, runner_opts, stop, dc.runner_threads == 0),
         Arc::new(HardwareProfiler::available_ram_mb),
         dc.memory_reserve_mb,
         parse_keep_alive(&dc.keep_alive)?,

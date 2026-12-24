@@ -28,9 +28,9 @@ class CatalogTest(unittest.TestCase):
         )
         self.runner = self.dir / "melstride-runner-transcribe"
 
-    def build(self, base_url=None):
+    def build(self, base_url=None, **kwargs):
         with contextlib.redirect_stderr(io.StringIO()):
-            return catalog.build_catalog(self.dir, base_url, self.manifest)
+            return catalog.build_catalog(self.dir, base_url, self.manifest, **kwargs)
 
     def test_local_catalog(self):
         data = elf() + b"x" * catalog.CHUNK_BYTES
@@ -106,6 +106,30 @@ class CatalogTest(unittest.TestCase):
         [result] = json.loads(passed.stdout)
         self.assertEqual(result["engine"], catalog.workspace_version(catalog.MANIFEST))
         self.assertEqual(list(result["runners"]), ["transcribe"])
+        mapped = subprocess.run(
+            [*command, "--transcribe-v3"], capture_output=True, text=True, check=True
+        )
+        [result] = json.loads(mapped.stdout)
+        self.assertEqual(list(result["runners"]), ["transcribe-x86-64-v3"])
+
+    def test_transcribe_variants(self):
+        v3 = self.dir / "melstride-runner-transcribe-x86-64-v3"
+        v4 = self.dir / "melstride-runner-transcribe-x86-64-v4"
+        v4.write_bytes(elf())
+        with self.assertRaises(FileNotFoundError):
+            self.build(transcribe_v3=True)
+        self.runner.write_bytes(elf())
+        runners = self.build(transcribe_v3=True)["runners"]
+        self.assertEqual(set(runners), {"transcribe-x86-64-v3", "transcribe-x86-64-v4"})
+        self.assertEqual(runners["transcribe-x86-64-v3"]["source"], str(self.runner))
+        v3.write_bytes(elf())
+        runners = self.build()["runners"]
+        self.assertEqual(
+            set(runners), {"transcribe", "transcribe-x86-64-v3", "transcribe-x86-64-v4"}
+        )
+        self.assertEqual(runners["transcribe-x86-64-v3"]["source"], str(v3))
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            self.build(transcribe_v3=True)
 
 
 if __name__ == "__main__":

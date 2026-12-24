@@ -32,13 +32,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang cmake jq libclang-dev pkg-config
       - name: Build runners
-        run: MAX_GLIBC=2.35 bash scripts/package.sh runners transcribe llama onnx
+        # Changed CPU flags rerun the native transcribe CMake build, so the second
+        # call produces a separate v3 binary after the baseline one is staged.
+        run: |
+          export MAX_GLIBC=2.35
+          TRANSCRIBE_CPU=baseline bash scripts/package.sh runners transcribe llama onnx
+          TRANSCRIBE_CPU=x86-64-v3 bash scripts/package.sh "$RUNNER_TEMP/runners-v3" transcribe
+          mv "$RUNNER_TEMP/runners-v3/melstride-runner-transcribe" runners/melstride-runner-transcribe-x86-64-v3
       - name: Reject AVX512 instructions
         # The build host may support AVX512 when user CPUs do not, so startup
         # checks cannot catch this. In 64-bit code, a leading 0x62 byte is always
         # EVEX. This also rejects AVX512 code guarded by runtime CPU detection.
         run: |
-          for name in transcribe llama onnx; do
+          for name in transcribe transcribe-x86-64-v3 llama onnx; do
             runner="runners/melstride-runner-${name}"
             echo "Checking ${runner}"
             # Use a file, not a pipe, so an objdump failure fails the step.
@@ -58,6 +64,7 @@ jobs:
       - name: Check runner startup on the build host
         run: |
           runners/melstride-runner-transcribe --help
+          runners/melstride-runner-transcribe-x86-64-v3 --help
           runners/melstride-runner-llama --help
           # ONNX reports startup errors over its protocol, without a help flag.
           if runners/melstride-runner-onnx </dev/null >response.bin 2>startup.log; then

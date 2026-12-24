@@ -16,6 +16,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from catalog import RUNNERS
+
 RUNNER = "melstride-runner-transcribe"
 MODEL = "whisper:tiny"
 MODEL_FILE = "melstride/models/whisper-tiny/ggml-tiny.bin"
@@ -70,7 +72,7 @@ def fingerprint(path):
     return digest, stat.st_ino, stat.st_mtime_ns, stat.st_mode
 
 
-def smoke(engine, package_dir, weights, wav, root):
+def smoke(engine, package_dir, weights, wav, root, expected):
     data = root / "data"
     packages = root / "packages"
     model = data / MODEL_FILE
@@ -84,7 +86,7 @@ def smoke(engine, package_dir, weights, wav, root):
         (root / name).mkdir(mode=0o700)
 
     shutil.copy2(engine, cli)
-    for name in ("transcribe", "llama", "onnx"):
+    for name in RUNNERS:
         source = package_dir / f"melstride-runner-{name}"
         if source.exists():
             check(not source.is_symlink() and source.is_file(), f"invalid runner: {source}")
@@ -134,7 +136,7 @@ def smoke(engine, package_dir, weights, wav, root):
     )
     before = fingerprint(installed[0])
     check(
-        before[0] == fingerprint(packages / RUNNER)[0],
+        before[0] == fingerprint(packages / f"melstride-runner-{expected}")[0],
         "installed runner differs from the package",
     )
     print("ok: first run installed only the transcribe runner")
@@ -155,17 +157,20 @@ def main():
     parser.add_argument("package_dir", type=Path, help=f"directory containing {RUNNER}")
     parser.add_argument("weights", type=Path, help=f"local {MODEL} weights (ggml-tiny.bin)")
     parser.add_argument("wav", type=Path, help="WAV file containing speech")
+    parser.add_argument("--expected", default="transcribe",
+                        choices=[name for name in RUNNERS if name.startswith("transcribe")],
+                        help="expected installed transcription variant")
     args = parser.parse_args()
 
     check(
         sys.platform == "linux" and platform.machine() == "x86_64",
         "requires Linux x86_64",
     )
-    for path in (args.engine, args.package_dir / RUNNER, args.weights, args.wav):
+    for path in (args.engine, args.package_dir / f"melstride-runner-{args.expected}", args.weights, args.wav):
         check(path.is_file(), f"not a file: {path}")
 
     with tempfile.TemporaryDirectory(prefix="melstride-smoke-") as tmp:
-        smoke(args.engine, args.package_dir, args.weights, args.wav, Path(tmp).resolve())
+        smoke(args.engine, args.package_dir, args.weights, args.wav, Path(tmp).resolve(), args.expected)
 
 
 if __name__ == "__main__":

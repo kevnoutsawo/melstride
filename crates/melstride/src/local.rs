@@ -42,14 +42,16 @@ impl LocalTranscriber {
                 )));
             }
             let config = MelstrideConfig::load()?;
-            let opts: RunnerSpawnOptions =
+            let mut opts: RunnerSpawnOptions =
                 crate::serve::runner_spawn_options(&config, &HardwareProfiler::detect())
                     .map_err(MelstrideError::Config)?;
             let language = match config.general.language.as_str() {
                 "" | "auto" => None,
                 tag => Some(tag.to_owned()),
             };
-            Ok((info.clone(), dm.model_path(info), language, opts))
+            let path = dm.model_path(info);
+            crate::thread_profile::apply(&mut opts, &path, config.daemon.runner_threads == 0);
+            Ok((info.clone(), path, language, opts))
         })
         .await
         .map_err(|e| MelstrideError::Model(e.to_string()))??;

@@ -8,6 +8,7 @@
 //! chat uses the optional llama.cpp runner or the configured polish backend.
 
 mod local;
+mod thread_profile;
 mod vad;
 pub use local::LocalTranscriber;
 pub use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and stage standalone runner binaries (Linux x86_64). Publishes nothing.
-# Usage: [MAX_GLIBC=2.35] bash scripts/package.sh NEW_OUTPUT_DIR {transcribe|llama|onnx}...
+# Usage: [MAX_GLIBC=2.35] [TRANSCRIBE_CPU=baseline] bash scripts/package.sh NEW_OUTPUT_DIR {transcribe|llama|onnx}...
+# TRANSCRIBE_CPU is x86-64-v3 (default) or baseline (generic x86_64, no AVX requirement).
 # MAX_GLIBC fails the run if a staged binary needs a newer glibc.
 # Test: MAX_GLIBC=2.0 must fail, MAX_GLIBC=99.0 must pass, MAX_GLIBC=abc must fail before building.
 set -euo pipefail
@@ -11,10 +12,11 @@ die() { printf 'package.sh: %s\n' "$*" >&2; exit 1; }
 (( $# >= 2 )) || die 'usage: package.sh NEW_OUTPUT_DIR {transcribe|llama|onnx}...'
 max_glibc=${MAX_GLIBC:-}
 [[ -z $max_glibc || $max_glibc =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "invalid MAX_GLIBC: $max_glibc"
-for tool in cargo jq ldd readelf; do
-  command -v "$tool" >/dev/null || die "missing required tool: $tool"
-done
-
+case ${TRANSCRIBE_CPU:=x86-64-v3} in
+  x86-64-v3) v3_flags=ON ;;
+  baseline) v3_flags=OFF ;;
+  *) die "invalid TRANSCRIBE_CPU: $TRANSCRIBE_CPU (want x86-64-v3 or baseline)" ;;
+esac
 [[ -n $1 ]] || die 'output directory is empty'
 out=$1
 [[ $out == /* ]] || out=$PWD/$out
@@ -33,19 +35,27 @@ for name in "$@"; do
   seen[$name]=1
 done
 
+# A prebuilt library bypasses all CMake instruction-set limits below.
+if [[ -n ${seen[transcribe]:-} && -v TRANSCRIBE_DIR ]]; then
+  die 'unset TRANSCRIBE_DIR: prebuilt libraries bypass portable CPU settings'
+fi
+for tool in cargo jq ldd readelf; do
+  command -v "$tool" >/dev/null || die "missing required tool: $tool"
+done
+
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 [[ $(rustc -vV | grep "^host: ") == "host: x86_64-unknown-linux-gnu" ]] || die "GNU Linux host required"
 
 # The packaged transcribe runner must not inherit the build host's CPU features:
 # a native build on an AVX-512 CI host dies with SIGILL on CPUs without it.
-# Target x86-64-v3. Every flag is explicit so a stale CMake cache cannot keep an
+# Target x86-64-v3 unless TRANSCRIBE_CPU=baseline. Every flag is explicit so a stale CMake cache cannot keep an
 # old value, and ours come last so they win over a caller's TRANSCRIBE_CMAKE_ARGS.
 if [[ -n ${seen[transcribe]:-} ]]; then
   # The build script applies CMAKE_ARGS after TRANSCRIBE_CMAKE_ARGS, so it could undo the pins.
   [[ -z ${CMAKE_ARGS:-} ]] || die 'unset CMAKE_ARGS: it can override the portable CPU baseline (use TRANSCRIBE_CMAKE_ARGS)'
   cpu_args=(-DGGML_NATIVE=OFF)
   for flag in SSE42 AVX AVX2 BMI2 FMA F16C; do
-    cpu_args+=("-DGGML_$flag=ON")
+    cpu_args+=("-DGGML_$flag=$v3_flags")
   done
   for flag in AVX_VNNI AVX512 AVX512_VBMI AVX512_VNNI AVX512_BF16 AMX_TILE AMX_INT8 AMX_BF16; do
     cpu_args+=("-DGGML_$flag=OFF")

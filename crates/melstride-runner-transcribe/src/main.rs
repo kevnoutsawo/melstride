@@ -12,7 +12,7 @@
 //!   responses through a mutex-guarded buffered stdout.
 
 use std::collections::VecDeque;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,8 +24,8 @@ use clap::{Parser, ValueEnum};
 use melstride_core::TranscriptionSegment;
 use melstride_core::runner::{
     FrameError, FrameKind, FramePipe, PROTOCOL_VERSION, ReadyMessage, ReadyOk, RunnerError,
-    RunnerErrorKind, RunnerRequest, RunnerResponse, RunnerTimings, TranscribeOk, bytes_to_pcm,
-    claim_frame_pipe, read_frame, write_json,
+    RunnerErrorKind, RunnerRequest, RunnerResponse, RunnerTimings, TranscribeOk, claim_frame_pipe,
+    read_frame, read_frame_header, write_json,
 };
 use transcribe_cpp::{
     Backend, CancelToken, Device, DeviceType, Error as TranscribeError, Model, ModelOptions,
@@ -33,6 +33,43 @@ use transcribe_cpp::{
 };
 
 const SAMPLE_RATE: f32 = 16_000.0;
+
+/// Read the next frame, decoding a PCM payload straight into its sample buffer.
+///
+/// Other frame kinds are drained and returned with no samples. A PCM payload whose
+/// length is not a multiple of 4 is also drained before `InvalidPcmLength` is
+/// returned, so the stream stays aligned on the next frame.
+fn read_pcm_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<f32>)>, FrameError> {
+    let Some((kind, len)) = read_frame_header(r)? else {
+        return Ok(None);
+    };
+    if kind != FrameKind::Pcm || !len.is_multiple_of(4) {
+        let drained = io::copy(&mut r.by_ref().take(len as u64), &mut io::sink())?;
+        if drained != len as u64 {
+            return Err(FrameError::UnexpectedEof);
+        }
+        return if kind == FrameKind::Pcm {
+            Err(FrameError::InvalidPcmLength(len))
+        } else {
+            Ok(Some((kind, Vec::new())))
+        };
+    }
+
+    // `len` is already capped by the header validation, so this allocation is bounded.
+    let mut pcm = vec![0.0f32; len / 4];
+    r.read_exact(bytemuck::cast_slice_mut(&mut pcm))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => FrameError::UnexpectedEof,
+            _ => FrameError::Io(e),
+        })?;
+    // The wire format is little-endian.
+    if cfg!(target_endian = "big") {
+        for sample in &mut pcm {
+            *sample = f32::from_bits(sample.to_bits().swap_bytes());
+        }
+    }
+    Ok(Some((kind, pcm)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendArg {
@@ -996,11 +1033,10 @@ fn main() -> ExitCode {
                 match req {
                     RunnerRequest::Transcribe { id, language } => {
                         // A transcribe JSON frame must be followed immediately by its PCM frame.
-                        // ponytail: reads PCM into a zero-filled Vec<u8>, then copies it into a
-                        // Vec<f32> (two extra passes over 640 KB, ~0.2 ms). Read straight into
-                        // the Vec<f32> if IPC ever nears its 1 ms budget.
-                        let pcm_bytes = match read_frame(&mut stdin) {
-                            Ok(Some((FrameKind::Pcm, bytes))) => bytes,
+                        let pcm = match read_pcm_frame(&mut stdin) {
+                            Ok(Some((FrameKind::Pcm, pcm))) => Ok(pcm),
+                            // Payload already consumed: reject this job, keep the stream.
+                            Err(e @ FrameError::InvalidPcmLength(_)) => Err(e),
                             Ok(Some((other, _))) => {
                                 eprintln!(
                                     "runner: protocol error: expected PCM frame after transcribe id={id}, got {other:?}"
@@ -1022,7 +1058,7 @@ fn main() -> ExitCode {
                             }
                         };
 
-                        let pcm = match bytes_to_pcm(&pcm_bytes) {
+                        let pcm = match pcm {
                             Ok(s) if !s.is_empty() => s,
                             Ok(_) => {
                                 send_response(
@@ -1250,6 +1286,72 @@ mod tests {
         assert_eq!((segs[1].start, segs[1].end), (1.0, 2.0));
         assert_eq!(segs[2].text, "Fine");
         assert_eq!((segs[2].start, segs[2].end), (2.1, 2.6));
+    }
+
+    #[test]
+    fn read_pcm_frame_decodes_samples_then_clean_eof() {
+        let samples = [0.0f32, -1.5, 0.25];
+        let mut wire = Vec::new();
+        melstride_core::runner::write_pcm(&mut wire, &samples).unwrap();
+
+        let mut r = wire.as_slice();
+        let (kind, pcm) = read_pcm_frame(&mut r).unwrap().unwrap();
+        assert_eq!(kind, FrameKind::Pcm);
+        assert_eq!(pcm, samples);
+        assert!(read_pcm_frame(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_pcm_frame_drains_rejected_payloads() {
+        use melstride_core::runner::{write_frame, write_pcm};
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, FrameKind::Pcm, &[1, 2, 3, 4, 5]).unwrap();
+        write_frame(&mut wire, FrameKind::Json, b"{}").unwrap();
+        write_pcm(&mut wire, &[0.5]).unwrap();
+
+        let mut r = wire.as_slice();
+        assert!(matches!(
+            read_pcm_frame(&mut r),
+            Err(FrameError::InvalidPcmLength(5))
+        ));
+        let (kind, _) = read_pcm_frame(&mut r).unwrap().unwrap();
+        assert_eq!(kind, FrameKind::Json);
+        let (kind, pcm) = read_pcm_frame(&mut r).unwrap().unwrap();
+        assert_eq!(kind, FrameKind::Pcm);
+        assert_eq!(pcm, [0.5]);
+    }
+
+    #[test]
+    fn read_pcm_frame_reports_truncation() {
+        // Aligned PCM, misaligned PCM and wrong-kind frames, cut in header and payload.
+        for (kind, len) in [
+            (FrameKind::Pcm, 8),
+            (FrameKind::Pcm, 7),
+            (FrameKind::Json, 8),
+        ] {
+            let mut wire = Vec::new();
+            melstride_core::runner::write_frame(&mut wire, kind, &vec![0u8; len]).unwrap();
+            for cut in [3, wire.len() - 1] {
+                assert!(
+                    matches!(
+                        read_pcm_frame(&mut &wire[..cut]),
+                        Err(FrameError::UnexpectedEof)
+                    ),
+                    "kind={kind:?} len={len} cut={cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_pcm_frame_rejects_oversize_header() {
+        let mut wire = u32::MAX.to_le_bytes().to_vec();
+        wire.push(FrameKind::Pcm as u8);
+        assert!(matches!(
+            read_pcm_frame(&mut wire.as_slice()),
+            Err(FrameError::Oversize { .. })
+        ));
     }
 
     #[test]

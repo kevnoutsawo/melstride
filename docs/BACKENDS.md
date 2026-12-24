@@ -111,7 +111,7 @@ directory each time. No step publishes files.
 
 ```sh
 bash scripts/package.sh ./runners transcribe onnx llama
-python3 scripts/catalog.py ./runners > local-catalog.json
+python3 scripts/catalog.py ./runners --transcribe-v3 > local-catalog.json
 export MELSTRIDE_BACKEND_CATALOG="$PWD/local-catalog.json"
 ```
 
@@ -135,8 +135,19 @@ containing those exact binaries. Review the output before adding it to
 dependencies, CPU instructions and licenses on your target before shipping.
 A successful ldd check only establishes library availability on the build host.
 
-The Linux x86-64 transcription package targets x86-64-v3 (including AVX2).
-Build from source for older CPUs. Package checks reject AVX-512 code.
+The default Linux staging command targets x86-64-v3. Label that package with
+`--transcribe-v3` so incompatible hosts skip it. For a generic runner, build
+with `TRANSCRIBE_CPU=baseline` and omit the flag. To offer both, put the
+generic file under `melstride-runner-transcribe` and the optimized one under
+`melstride-runner-transcribe-x86-64-v3` in the same directory. Run the
+generator without the flag. The candidate workflow follows this layout.
+
+The CLI selects one compatible entry at install time. It tries
+`transcribe-x86-64-v4`, then `transcribe-x86-64-v3`, then `transcribe`.
+Only trusted catalogs can supply a v4 build. The candidate workflow rejects
+AVX-512. A cached executable remains in use offline. Reprovision when moving a
+data directory to a different CPU. For a mixed directory on a v3 machine,
+pass `--expected transcribe-x86-64-v3` to the smoke test.
 
 Set `MAX_GLIBC=2.35` when staging to reject binaries requiring a newer glibc.
 The [candidate workflow](../.github/workflows/packages.yml) builds on Ubuntu

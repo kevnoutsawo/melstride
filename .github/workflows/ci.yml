@@ -51,6 +51,12 @@ jobs:
       - run: cargo build --locked --workspace
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Record IPC latency on the shared host
+        shell: bash
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p melstride --test runner_lifecycle ipc_microbenchmark_10s_pcm_200_round_trips -- --ignored --nocapture | tee ipc.log
+          grep 'IPC micro-benchmark' ipc.log >> "$GITHUB_STEP_SUMMARY"
       - name: Test optional MP3 and FLAC decoding
         run: cargo test --locked -p melstride-audio -p melstride --features formats --lib --bins
       - name: Lint optional audio formats
@@ -59,6 +65,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bash -n scripts/package.sh
+          for cpu in baseline x86-64-v3; do
+            if msg=$(TRANSCRIBE_CPU="$cpu" TRANSCRIBE_DIR=/unexpected bash scripts/package.sh "$RUNNER_TEMP/test-$cpu" transcribe 2>&1); then
+              echo "Unexpectedly accepted TRANSCRIBE_DIR for $cpu"
+              exit 1
+            fi
+            grep -F 'unset TRANSCRIBE_DIR' <<<"$msg"
+          done
+          bash -n scripts/benchmark_builds.sh
           python3 -B -m unittest discover -s scripts
           python3 scripts/smoke.py --help
       - name: Build optional ONNX Runtime runner

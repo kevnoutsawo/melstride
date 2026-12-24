@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-RUNNERS = ("transcribe", "llama", "onnx")
+TRANSCRIBE_V3 = "transcribe-x86-64-v3"
+RUNNERS = ("transcribe", TRANSCRIBE_V3, "transcribe-x86-64-v4", "llama", "onnx")
 MAX_BYTES = 1 << 30  # The engine rejects binaries over 1 GiB.
 CHUNK_BYTES = 1 << 20
 MANIFEST = Path(__file__).resolve().parents[1] / "Cargo.toml"
@@ -79,7 +80,7 @@ def package(path, source):
     return {"source": source, "bytes": size, "sha256": digest.hexdigest()}
 
 
-def build_catalog(directory, base_url=None, manifest=MANIFEST):
+def build_catalog(directory, base_url=None, manifest=MANIFEST, transcribe_v3=False):
     directory = Path(directory).resolve(strict=True)
     if base_url is not None:
         base_url = check_base_url(base_url)
@@ -87,10 +88,17 @@ def build_catalog(directory, base_url=None, manifest=MANIFEST):
     for name in RUNNERS:
         path = directory / f"melstride-runner-{name}"
         source = str(path) if base_url is None else f"{base_url}/{path.name}"
+        key = TRANSCRIBE_V3 if transcribe_v3 and name == "transcribe" else name
         try:
-            runners[name] = package(path, source)
+            entry = package(path, source)
         except FileNotFoundError:
+            if key != name:  # Explicitly requested, so it must exist.
+                raise
             print(f"note: {path.name} not found, omitted", file=sys.stderr)
+            continue
+        if key in runners:
+            raise ValueError(f"{path}: conflicts with --transcribe-v3, both provide {key}")
+        runners[key] = entry
     if not runners:
         raise ValueError(f"no melstride-runner-NAME files in {directory}")
     return {
@@ -107,9 +115,16 @@ def main():
     parser.add_argument(
         "--base-url", metavar="HTTPS", help="HTTPS prefix (default: absolute local paths)"
     )
+    parser.add_argument(
+        "--transcribe-v3",
+        action="store_true",
+        help=f"list melstride-runner-transcribe as {TRANSCRIBE_V3} (for AVX2-only builds)",
+    )
     args = parser.parse_args()
     try:
-        catalog = build_catalog(args.directory, args.base_url)
+        catalog = build_catalog(
+            args.directory, args.base_url, transcribe_v3=args.transcribe_v3
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps([catalog], indent=2))
