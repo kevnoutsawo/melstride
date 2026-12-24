@@ -25,6 +25,8 @@ pub enum Backend {
     Transcribe,
     Llama,
     Onnx,
+    #[value(name = "onnxruntime")]
+    OnnxRuntime,
 }
 
 impl Backend {
@@ -33,13 +35,14 @@ impl Backend {
             Self::Transcribe => "transcribe",
             Self::Llama => "llama",
             Self::Onnx => "onnx",
+            Self::OnnxRuntime => "onnxruntime",
         }
     }
     fn binary(self) -> String {
         format!("melstride-runner-{}", self.key())
     }
     fn override_dir(self) -> io::Result<Option<PathBuf>> {
-        if matches!(self, Self::Onnx) {
+        if matches!(self, Self::Onnx | Self::OnnxRuntime) {
             // LocalVad accepts explicit paths and does not read daemon config.
             return Ok(None);
         }
@@ -79,14 +82,14 @@ pub fn command(cmd: Command) -> Res {
             }
             Ok(())
         }
-        Command::Install { backend } => ensure(backend, true),
+        Command::Install { backend } => ensure(backend, Mode::Install),
     }
 }
 
 pub fn for_model(runtime: ModelRuntime) -> Res {
     match runtime {
-        ModelRuntime::TranscribeCpp => ensure(Backend::Transcribe, false),
-        ModelRuntime::LlamaCpp => ensure(Backend::Llama, false),
+        ModelRuntime::TranscribeCpp => ensure(Backend::Transcribe, Mode::Pull),
+        ModelRuntime::LlamaCpp => ensure(Backend::Llama, Mode::Pull),
         ModelRuntime::WhisperCpp => Err("legacy whisper.cpp is unsupported".into()),
     }
 }
@@ -120,47 +123,76 @@ impl Catalog {
     }
 }
 
+// Keep single-platform catalogs compatible with the original local format.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CatalogFile {
+    One(Catalog),
+    Many(Vec<Catalog>),
+}
+
+fn select_catalog(json: &[u8]) -> serde_json::Result<Option<Catalog>> {
+    Ok(match serde_json::from_slice(json)? {
+        CatalogFile::One(c) => Some(c).filter(Catalog::matches_host),
+        CatalogFile::Many(entries) => entries.into_iter().find(Catalog::matches_host),
+    })
+}
+
 fn catalog() -> Result<Option<Catalog>, Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(path) = std::env::var_os("MELSTRIDE_BACKEND_CATALOG") {
-        let path = PathBuf::from(path);
-        if !path.is_absolute() {
-            return Err("backend catalog path must be absolute".into());
-        }
-        let local: Catalog = serde_json::from_reader(File::open(path)?)?;
-        if !local.matches_host() {
-            return Err(
-                "backend catalog does not match this engine version, OS and architecture".into(),
-            );
-        }
-        return Ok(Some(local));
+    let Some(path) = std::env::var_os("MELSTRIDE_BACKEND_CATALOG").filter(|v| !v.is_empty()) else {
+        return Ok(select_catalog(BUILTIN.as_bytes())?);
+    };
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("backend catalog path must be absolute".into());
     }
-    Ok(bundled_catalog(BUILTIN)?)
+    let host = select_catalog(&fs::read(path)?)?;
+    if host.is_none() {
+        return Err(
+            "backend catalog does not match this engine version, OS and architecture".into(),
+        );
+    }
+    Ok(host)
 }
 
-fn bundled_catalog(json: &str) -> serde_json::Result<Option<Catalog>> {
-    let releases: Vec<Catalog> = serde_json::from_str(json)?;
-    Ok(releases.into_iter().find(Catalog::matches_host))
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Explicitly install or verify the managed package.
+    Install,
+    /// Weights can be pulled for use on another machine.
+    Pull,
+    /// Inference requires a usable runner.
+    Inference,
 }
 
-pub fn ensure(backend: Backend, explicit: bool) -> Res {
-    if !explicit
-        && std::env::var_os("MELSTRIDE_BACKEND_CATALOG").is_none()
-        && bundled_catalog(BUILTIN)?.is_none()
-    {
-        return Ok(());
+pub fn ensure(backend: Backend, mode: Mode) -> Res {
+    if matches!(backend, Backend::OnnxRuntime) {
+        let target = runtime_path()?;
+        if mode != Mode::Install && target.is_file() {
+            return Ok(());
+        }
+        return provision(backend.key(), &target, mode);
     }
-    let dir = backend.override_dir()?;
+    if let Some(dir) = backend.override_dir()? {
+        return match mode {
+            Mode::Install => Err(format!(
+                "runner_dir overrides managed {} installs. Place the runner in {} or clear [daemon] runner_dir.",
+                backend.key(),
+                dir.display()
+            ).into()),
+            Mode::Pull => Ok(()),
+            Mode::Inference => {
+                runner_binary_path(Some(&dir), &backend.binary())?;
+                Ok(())
+            }
+        };
+    }
     let name = backend.binary();
-    let found = runner_binary_path(dir.as_deref(), &name);
-    if dir.is_some() {
-        found?;
-        return Ok(());
-    }
-    if !explicit && found.is_ok() {
+    if mode != Mode::Install && runner_binary_path(None, &name).is_ok() {
         return Ok(());
     }
     let target = managed_runner_dir()?.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    provision(backend.key(), &target, explicit)
+    provision(backend.key(), &target, mode)
 }
 
 fn runtime_path() -> Result<PathBuf, melstride::MelstrideError> {
@@ -169,25 +201,24 @@ fn runtime_path() -> Result<PathBuf, melstride::MelstrideError> {
 }
 
 pub fn onnx_runtime() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    let path = runtime_path()?;
-    if !path.is_file() {
-        provision("onnxruntime", &path, true)?;
-    }
-    Ok(path)
+    ensure(Backend::OnnxRuntime, Mode::Inference)?;
+    Ok(runtime_path()?)
 }
 
-fn provision(key: &str, target: &Path, required: bool) -> Res {
-    let Some(catalog) = catalog()? else {
-        if required {
-            return Err(format!("no bundled {key} package for this platform; build from source or set MELSTRIDE_BACKEND_CATALOG").into());
+fn provision(key: &str, target: &Path, mode: Mode) -> Res {
+    install_from_catalog(catalog()?.as_ref(), key, target, mode)
+}
+
+fn install_from_catalog(catalog: Option<&Catalog>, key: &str, target: &Path, mode: Mode) -> Res {
+    let Some(package) = catalog.and_then(|c| c.runners.get(key)) else {
+        if mode == Mode::Pull {
+            return Ok(());
         }
-        // Allow weights-only pulls on hosts without released packages.
-        return Ok(());
+        return Err(format!(
+            "no {key} package for this platform; build from source or set MELSTRIDE_BACKEND_CATALOG"
+        )
+        .into());
     };
-    let package = catalog
-        .runners
-        .get(key)
-        .ok_or_else(|| format!("missing {key} package in backend catalog"))?;
     install(package, target)?;
     eprintln!("verified {}", target.display());
     Ok(())
@@ -202,7 +233,8 @@ fn source(location: &str) -> Result<Box<dyn Read>, Box<dyn std::error::Error + S
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(300)))
-        .max_redirects(0)
+        .https_only(true)
+        .max_redirects(5)
         .build()
         .into();
     let response = agent.get(location).call()?;
@@ -210,6 +242,12 @@ fn source(location: &str) -> Result<Box<dyn Read>, Box<dyn std::error::Error + S
         return Err(format!("runner download returned HTTP {}", response.status()).into());
     }
     Ok(Box::new(response.into_body().into_reader()))
+}
+
+fn adjacent(target: &Path, suffix: &str) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 fn install(pkg: &Package, target: &Path) -> Res {
@@ -226,19 +264,32 @@ fn install(pkg: &Package, target: &Path) -> Res {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(target.with_extension("lock"))?;
+        .open(adjacent(target, ".lock"))?;
     lock.lock()?;
+    if target.is_symlink() {
+        return Err("managed install destination is a symlink".into());
+    }
     if target.try_exists()? {
-        if target.metadata()?.len() == pkg.bytes
+        if target.is_file()
+            && target.metadata()?.len() == pkg.bytes
             && compute_sha256(target)?.eq_ignore_ascii_case(&pkg.sha256)
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if target.metadata()?.permissions().mode() & 0o100 == 0 {
+                    fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
+                }
+            }
             return Ok(());
         }
         return Err("installed runner differs from catalog; preserving existing executable".into());
     }
-    let temp = target.with_extension("partial");
-    if temp.try_exists()? {
-        fs::remove_file(&temp)?;
+    let temp = adjacent(target, ".partial");
+    if let Err(e) = fs::remove_file(&temp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e.into());
     }
     let mut file = File::create_new(&temp)?;
     let result = (|| -> Res {
@@ -300,12 +351,21 @@ mod tests {
             "arch": std::env::consts::ARCH, "runners": {}
         });
         let host = entry.clone();
+        assert!(
+            select_catalog(host.to_string().as_bytes())
+                .unwrap()
+                .is_some()
+        );
         for field in ["engine", "os", "arch"] {
             entry = host.clone();
             entry[field] = "different".into();
-            assert!(bundled_catalog(&format!("[{entry}]")).unwrap().is_none());
             assert!(
-                bundled_catalog(&format!("[{entry},{host}]"))
+                select_catalog(format!("[{entry}]").as_bytes())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                select_catalog(format!("[{entry},{host}]").as_bytes())
                     .unwrap()
                     .is_some()
             );
@@ -324,6 +384,33 @@ mod tests {
                 assert!(pkg.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             }
         }
+    }
+
+    #[test]
+    fn absent_package_allows_only_weights_pull() {
+        let f = Fixture::new("partial");
+        let mut runners = BTreeMap::new();
+        runners.insert(
+            "transcribe".to_owned(),
+            Package {
+                source: f.pkg.source.clone(),
+                sha256: f.pkg.sha256.clone(),
+                bytes: f.pkg.bytes,
+            },
+        );
+        let partial = Catalog {
+            engine: env!("CARGO_PKG_VERSION").into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            runners,
+        };
+        for catalog in [None, Some(&partial)] {
+            install_from_catalog(catalog, "llama", &f.target, Mode::Pull).unwrap();
+            for mode in [Mode::Install, Mode::Inference] {
+                assert!(install_from_catalog(catalog, "llama", &f.target, mode).is_err());
+            }
+        }
+        assert!(!f.target.exists());
     }
 
     #[test]
@@ -358,7 +445,7 @@ mod tests {
         f.pkg.bytes += 1;
         f.pkg.sha256 = "0".repeat(64);
         assert!(install(&f.pkg, &f.target).is_err());
-        assert!(!f.target.exists() && !f.target.with_extension("partial").exists());
+        assert!(!f.target.exists() && !adjacent(&f.target, ".partial").exists());
         fs::write(&f.target, b"known-good").unwrap();
         assert!(install(&f.pkg, &f.target).is_err());
         assert_eq!(fs::read(&f.target).unwrap(), b"known-good");
@@ -367,5 +454,27 @@ mod tests {
     fn forbid_relative_and_plain_http_sources() {
         assert!(source("runner").is_err());
         assert!(source("http://localhost/runner").is_err());
+    }
+
+    #[test]
+    fn replace_stale_partial_and_repair_permissions_offline() {
+        let f = Fixture::new("repair");
+        let partial = adjacent(&f.target, ".partial");
+        fs::create_dir_all(f.target.parent().unwrap()).unwrap();
+        fs::write(&partial, b"interrupted download").unwrap();
+        install(&f.pkg, &f.target).unwrap();
+        assert!(!partial.exists());
+        assert_eq!(fs::read(&f.target).unwrap(), b"test runner");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = f.target.parent();
+            fs::remove_file(&f.pkg.source).unwrap();
+            fs::set_permissions(&f.target, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(runner_binary_path(dir, "runner").is_err());
+            install(&f.pkg, &f.target).unwrap();
+            assert_eq!(runner_binary_path(dir, "runner").unwrap(), f.target);
+        }
     }
 }

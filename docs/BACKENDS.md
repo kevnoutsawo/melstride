@@ -32,6 +32,10 @@ which native binaries the CLI may install. The SHA-256 values protect against
 damaged or substituted downloads only when the catalog itself is trusted.
 The CLI never downloads a replacement catalog.
 
+The file contains one JSON catalog object or an array of them. The CLI uses
+the entry matching its engine version, OS and architecture. An empty
+`MELSTRIDE_BACKEND_CATALOG` is treated as unset.
+
 ### Example for Linux x86-64
 
 This example uses a transcription runner you built or obtained from a trusted
@@ -58,26 +62,37 @@ melstride backend list
 ```
 
 Use the engine version, OS and architecture from `melstride backend list`.
-Each package source must be an absolute file path or a direct HTTPS URL
-without redirects. Supply the raw binary, up to 1 GiB. The optional keys
+Each package source must be an absolute file path or an HTTPS URL. Downloads
+follow at most five redirects, HTTPS only. Size and SHA-256 are always
+required. Supply the raw binary, up to 1 GiB. The optional keys
 `llama` and `onnx` use the same format. For managed [voice detection](VAD.md),
 also specify `onnxruntime` with the native runtime library or use
-`--runtime PATH` to supply your own.
+`--runtime PATH` to supply your own. To prepare managed voice detection for
+offline use, install the runner and runtime separately:
+
+```sh
+melstride backend install onnx
+melstride backend install onnxruntime
+```
 
 With the catalog enabled, CLI `pull`, `run` and `vad` install a missing
-runner before use. To provision ahead of time use `backend install NAME`.
+runner before use. `run` validates the model and required files before
+installing anything. To provision ahead of time use `backend install NAME`.
 Installs use a per-file lock, verify size and digest, then rename into place.
 A different existing managed executable is preserved. Cached files work
 without the catalog or network. Each file activates independently.
 
-Without a matching catalog, `pull` downloads only model weights. HTTP requests and
+`pull` downloads only model weights when no catalog matches, the matching
+catalog lacks the needed runner, or `runner_dir` is configured. HTTP requests and
 Rust library calls never install executables. For a daemon on another machine,
 provision runners on that machine before sending inference requests.
 
 ## Locations and memory
 
 An explicit `[daemon] runner_dir` overrides managed lookup for transcription
-and chat. Otherwise Melstride checks its platform data directory under
+and chat. While it is set, `backend install transcribe` and
+`backend install llama` return an error.
+Otherwise Melstride checks its platform data directory under
 `melstride/runners/<engine>/<os>-<arch>/`, then the executable directory.
 Runner discovery never searches PATH.
 

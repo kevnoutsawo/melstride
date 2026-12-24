@@ -337,12 +337,45 @@ fn rm(model: &str) -> Res {
     Ok(())
 }
 
-fn run(model: &str, file: &std::path::Path) -> Res {
-    let audio = melstride_audio::load_wav(file)?;
+/// Reject unusable audio before any runner is provisioned.
+fn require_audio(audio: &melstride_core::AudioBuffer) -> Res {
     if audio.is_empty() {
         return Err("audio file has no samples".into());
     }
-    backend::ensure(backend::Backend::Transcribe, false)?;
+    if !audio.samples.iter().all(|s| s.is_finite()) {
+        return Err("audio file contains non-finite samples".into());
+    }
+    Ok(())
+}
+
+/// Reject a missing or non-regular file before any runner is provisioned.
+fn require_file(path: &Path, what: &str) -> Res {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{what} {} is not a regular file", path.display()).into());
+    }
+    Ok(())
+}
+
+/// Reject an unknown, non-transcription or uninstalled model before any runner is provisioned.
+fn require_local_model(model: &str) -> Res {
+    let registry = ModelRegistry::with_default_models();
+    let info = registry.resolve(model)?;
+    if info.runtime != melstride_models::ModelRuntime::TranscribeCpp {
+        return Err(format!("{} is not a local transcription model", info.reference).into());
+    }
+    let dm = DownloadManager::with_default_dir().map_err(|e| e.to_string())?;
+    if !dm.is_downloaded(info) {
+        return Err(format!("model not installed. Run melstride pull {}", info.reference).into());
+    }
+    Ok(())
+}
+
+fn run(model: &str, file: &std::path::Path) -> Res {
+    require_local_model(model)?;
+    let audio = melstride_audio::load_wav(file)?;
+    require_audio(&audio)?;
+    backend::ensure(backend::Backend::Transcribe, backend::Mode::Inference)?;
     let audio_secs = audio.duration_secs();
     let rt = tokio::runtime::Runtime::new()?;
     let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
@@ -371,8 +404,17 @@ fn run(model: &str, file: &std::path::Path) -> Res {
 }
 
 fn vad(model: &Path, runtime: Option<&Path>, wav: &Path) -> Res {
+    require_file(model, "VAD model")?;
+    if let Some(path) = runtime {
+        require_file(path, "ONNX Runtime library")?;
+    }
     let audio = melstride_audio::load_wav(wav)?;
-    backend::ensure(backend::Backend::Onnx, false)?;
+    require_audio(&audio)?;
+    // Same limit as `LocalVad::analyze`, checked here before provisioning.
+    if audio.samples.len() > 600 * audio.sample_rate as usize {
+        return Err("audio too long for VAD (maximum is 600 seconds)".into());
+    }
+    backend::ensure(backend::Backend::Onnx, backend::Mode::Inference)?;
     let managed;
     let runtime = match runtime {
         Some(path) => path,

@@ -110,6 +110,17 @@ pub fn managed_runner_dir() -> Result<PathBuf, MelstrideError> {
     Ok(dir)
 }
 
+fn usable_runner(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
 /// Resolve an explicit override, then a managed runner, then a sibling. Never search PATH.
 pub fn runner_binary_path(
     runner_dir: Option<&Path>,
@@ -123,7 +134,7 @@ pub fn runner_binary_path(
         && let Ok(root) = managed_runner_dir()
     {
         let path = root.join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
-        if path.is_file() {
+        if usable_runner(&path) {
             return Ok(path);
         }
     }
@@ -139,7 +150,7 @@ pub fn runner_binary_path(
     };
     let filename = format!("{bin_name}{}", std::env::consts::EXE_SUFFIX);
     let candidate = dir.join(filename);
-    if candidate.is_file() {
+    if usable_runner(&candidate) {
         Ok(candidate)
     } else {
         let features = match bin_name {
@@ -148,7 +159,7 @@ pub fn runner_binary_path(
             _ => "",
         };
         Err(MelstrideError::Model(format!(
-            "runner binary not found at {} — build it with `cargo build --release -p {bin_name}{features}` \
+            "runner binary not found or not executable at {} — build it with `cargo build --release -p {bin_name}{features}` \
              or install the matching managed backend",
             candidate.display()
         )))
