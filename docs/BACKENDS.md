@@ -135,6 +135,9 @@ containing those exact binaries. Review the output before adding it to
 dependencies, CPU instructions and licenses on your target before shipping.
 A successful ldd check only establishes library availability on the build host.
 
+The Linux x86-64 transcription package targets x86-64-v3 (including AVX2).
+Build from source for older CPUs. Package checks reject AVX-512 code.
+
 Set `MAX_GLIBC=2.35` when staging to reject binaries requiring a newer glibc.
 The [candidate workflow](../.github/workflows/packages.yml) builds on Ubuntu
 22.04 and checks startup. This checks direct glibc requirements only. Verify

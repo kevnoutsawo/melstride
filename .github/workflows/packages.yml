@@ -33,6 +33,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential clang cmake jq libclang-dev pkg-config
       - name: Build runners
         run: MAX_GLIBC=2.35 bash scripts/package.sh runners transcribe llama onnx
+      - name: Reject AVX512 instructions
+        # The build host may support AVX512 when user CPUs do not, so startup
+        # checks cannot catch this. In 64-bit code, a leading 0x62 byte is always
+        # EVEX. This also rejects AVX512 code guarded by runtime CPU detection.
+        run: |
+          for name in transcribe llama onnx; do
+            runner="runners/melstride-runner-${name}"
+            echo "Checking ${runner}"
+            # Use a file, not a pipe, so an objdump failure fails the step.
+            objdump -dw "$runner" > "$RUNNER_TEMP/runner.asm"
+            # Wrapped byte lines have no mnemonic field; skip them and bad opcodes.
+            awk -F '\t' '
+              $2 ~ /^62 / && $3 != "" && $3 !~ /^\(bad\)/ {
+                print
+                if (++found == 5) exit
+              }
+              END { exit (found > 0) }
+            ' "$RUNNER_TEMP/runner.asm" || {
+              echo "::error::AVX512 check failed for ${runner}"
+              exit 1
+            }
+          done
       - name: Check runner startup on the build host
         run: |
           runners/melstride-runner-transcribe --help
