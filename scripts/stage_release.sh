@@ -29,6 +29,11 @@ mkdir -p -- "$out"
 install -m 755 -- "$runners"/melstride-runner-transcribe{,-x86-64-v3} "$out/"
 install -m 644 -- LICENSE NOTICE "$out/"
 [[ -s THIRD_PARTY_NOTICES.md ]] || die 'missing or empty third-party notices'
+grep -Fq 'The Linux alpha runners exclude the Kestrel-derived Parakeet segmenter.' THIRD_PARTY_NOTICES.md ||
+  die 'notices must identify the excluded Parakeet segmenter'
+if grep -Fq 'src/arch/parakeet/longform.cpp' THIRD_PARTY_NOTICES.md; then
+  die 'notices list the excluded Parakeet segmenter as a bundled source'
+fi
 install -m 644 -- THIRD_PARTY_NOTICES.md "$out/"
 
 embedded=crates/melstride/backends.json

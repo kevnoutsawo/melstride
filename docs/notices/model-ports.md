@@ -5,7 +5,7 @@ Package: `transcribe-cpp-sys` 0.6.0, from
 (commit recorded in the crate's `.cargo_vcs_info.json`).
 MIT License, Copyright (c) 2026 The transcribe.cpp authors.
 
-This file covers the Parakeet long-form segmenter (kestrel), code that follows
+This file covers Parakeet behavioral references, code that follows
 NVIDIA NeMo, and the Whisper and Cohere model code. It supplements the crate's
 own `THIRD-PARTY-LICENSES.md`, which covers the vendored ggml, miniz and
 Silero VAD components.
@@ -19,37 +19,12 @@ Conventions:
 - Copyright lines are quoted from the linked upstream files.
 - Full license texts are reproduced below with their source URLs.
 
-## 1. kestrel 0.9.1 (Parakeet long-form segmentation)
+## 1. Kestrel 0.9.1 behavioral references
 
-- Project: <https://github.com/m87-labs/kestrel>, <https://pypi.org/project/kestrel/0.9.1/>
-- Local files: `src/arch/parakeet/longform.h`, `src/arch/parakeet/longform.cpp`
-- Relationship: port. `longform.h` states "Port of kestrel 0.9.1 segment.py / vad.py."
-- Revision: commit `0e637ebf46964a9d1c15121eb40a09005bddbc05`, whose
-  `pyproject.toml` has version 0.9.1. The repository has no `v0.9.1` tag.
-
-| Upstream file | Ported parts named in `longform.h` |
-|---|---|
-| [`kestrel/models/parakeet_tdt/segment.py`](https://github.com/m87-labs/kestrel/blob/0e637ebf46964a9d1c15121eb40a09005bddbc05/kestrel/models/parakeet_tdt/segment.py) | `pauses_from_speech`, `next_cut`, `fits_one_segment`, `pause_segments` |
-| [`kestrel/models/parakeet_tdt/vad.py`](https://github.com/m87-labs/kestrel/blob/0e637ebf46964a9d1c15121eb40a09005bddbc05/kestrel/models/parakeet_tdt/vad.py) | `speech_regions` |
-| [`kestrel/models/asr/audio.py`](https://github.com/m87-labs/kestrel/blob/0e637ebf46964a9d1c15121eb40a09005bddbc05/kestrel/models/asr/audio.py) | `AudioChunks.chunks` block sizing |
-
-kestrel is also the behavioral reference for the length masking and the global
-symbol budget options in `src/arch/parakeet/` and `src/conformer/`.
-
-**Copyright and license: none found to reproduce.** At this commit:
-
-- the three files above have no copyright, SPDX or license header;
-- no path in the repository tree contains "license", "notice" or "copying";
-- `pyproject.toml` and the PyPI metadata for 0.9.1 declare no license;
-- the README "License" section reads: "Local inference is free and requires no
-  API key." and "Finetuned-model inference requires a Moondream API key", with
-  a link to <https://moondream.ai/pricing>;
-- `MANIFEST.in` includes `LICENSE.md`, but the repository has no such file. It
-  was removed in commit
-  [`fb8d0d7`](https://github.com/m87-labs/kestrel/commit/fb8d0d7e1799bb87b846c92f2f7275a32a2dc020)
-  ("prepare 0.1.1 for release"). The
-  [earlier text](https://github.com/m87-labs/kestrel/blob/5f3b0fd2f66bc05cf1a480c4223061209a35ce85/LICENSE.md)
-  was a Business Source License naming M87 Labs, Inc. as licensor.
+The Linux alpha runners exclude the Kestrel-derived Parakeet segmenter.
+[Kestrel 0.9.1](https://github.com/m87-labs/kestrel/tree/0e637ebf46964a9d1c15121eb40a09005bddbc05)
+remains a behavioral reference for length masking and the global symbol
+budget options in `src/arch/parakeet/` and `src/conformer/`.
 
 ## 2. NVIDIA NeMo
 
