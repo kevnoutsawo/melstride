@@ -1,12 +1,42 @@
 # Melstride roadmap
 
-Melstride is the private inference engine. Miril is the first independent client.
+Melstride is a local-first audio inference engine. Miril is its first independent client.
 Keep speech first. The Rust library, CLI and HTTP API share the same model
 registry and runner protocol. Release only after repeatable stability checks.
 
 See [CPU validation](VALIDATION.md) for the first post-split measurements.
 
-## Current milestone
+## Current milestone — Phase 5 public developer alpha
+
+Freeze feature development for `v0.1.0-alpha.1`. The first packaged target
+is Linux x86-64 CPU transcription with Whisper and Parakeet. Keep source
+private during preparation. Review the final release candidate before
+changing visibility. Publish only after approval.
+
+Follow the [release checklist](RELEASE.md). The source build and the
+published package have separate verification steps.
+
+- [x] Scan all 12 commits through `c297373` and the 21 historical workflow
+  logs for secrets. The only history match was a catalog key variable.
+- [x] Verify a clean local catalog install, Whisper Tiny pull, offline reuse,
+  and matching CLI, HTTP and Rust SDK transcripts on Linux.
+- [x] Generate notices for the two default CPU binaries from the locked
+  dependency graph, Rust toolchain and native source attributions.
+- [ ] Resolve remaining [license review items](LICENSING.md) and review
+  the final diff, repository history, logs and artifact visibility.
+- [x] Validate decoder memory limits, keep-alive handling, loopback proxy
+  isolation and a distinct prerelease runner directory.
+- [x] Exclude the Kestrel segmentation port from both Linux packages.
+  Confirm both variants match reference transcripts and work offline locally.
+- [ ] Repeat compatibility and performance checks on Ubuntu 22.04 release artifacts.
+- [ ] Stage the CLI, optional runners, notices and checksums privately.
+- [ ] Pin reviewed HTTPS assets and hashes in the production backend catalog.
+- [ ] Repeat clean installation, first pull and offline reuse with staged binaries.
+- [ ] Recheck onboarding and the agent prompt against the release candidate.
+- [ ] After approval, make the repository public, publish the alpha and
+  verify anonymous downloads from a clean environment.
+
+## Phase 4 implementation and remaining validation
 
 - [x] Phase 4 slices 1 and 2. Shared process supervisor for Parakeet and Whisper.
 - [x] Standalone Rust workspace, local transcription library, CLI, private desktop
@@ -26,7 +56,7 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
   Silero v6 clip analysis via Rust and CLI. Real model verified on Linux.
 - [ ] Validate real ONNX inference on macOS and Windows. Add model registry
   support and streaming VAD sessions before enabling automatic recording.
-- [ ] Follow with cloud runners. Benchmark before changing defaults.
+- [ ] After alpha, add opt-in cloud runners. Benchmark before changing defaults.
 
 ## Phase 4 milestone — inference optimization
 
@@ -45,7 +75,9 @@ offline use, manual overrides and lazy loading.
 - [x] Read PCM directly into the sample buffer and measure transfer time
   and peak memory with warm runners.
 - [x] Add matched-report regression checks and informational CI timing.
-- [ ] Reproduce the [first measurements](PERFORMANCE.md#first-cpu-measurements)
+- [x] Compare GCC 11 and 12 packages against local inference on Intel and
+  AMD. [GCC 12 passed all eight comparisons](https://github.com/kevnoutsawo/melstride/commit/c297373) and retained the glibc 2.35 ceiling.
+- [ ] Extend the [first measurements](PERFORMANCE.md#first-cpu-measurements)
   on a second machine. Investigate Parakeet tail latency and its 5.41 ms
   overhead result. Require T1 warm medians within 1 ms for IPC and 5 ms
   for total non-model work. Track p95, cold load, peak RSS and accuracy
@@ -86,10 +118,10 @@ These improvements do not block the first release.
 
 ## Release sequence
 
-5. Linux x86-64 alpha. Validate WAV normalization, extend optional MP3/FLAC decoding beyond CLI transcription,
-   benchmark CPU and Vulkan, finish package and native license review, verify a
-   clean installation and SDK examples. Add speech generation only after voice
-   permissions, watermarking and the generation safety checks are in place.
+5. Ship the Linux CPU transcription alpha above. After initial release,
+   schedule cloud runners, broader format support, Vulkan, additional
+   models and physical testing on more CPU generations. Speech generation
+   requires voice permissions, watermarking and safety checks in Phase 7.
 6. Support the Miril client with partial transcripts, cancellation, VAD and
    optional denoising. Retain denoising only if word error rate improves.
 7. Expand voices, realtime transport, accessibility and SDK coverage.

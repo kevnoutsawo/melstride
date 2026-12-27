@@ -2,7 +2,7 @@
 
 # Phase 4, slice 1: the transcription runner
 
-Status: approved by Kevin 2026-12-16; being built on `feat/runner-transcribe`. This is the
+Status: approved 2026-12-16; being built on `feat/runner-transcribe`. This is the
 build spec for the first Phase 4 slice: `mirild` serves Parakeet-TDT-0.6B-v3
 through a `transcribe.cpp` runner subprocess. Read it whole before writing code;
 the "why" notes are there so the builder can make the small calls this spec
@@ -33,7 +33,7 @@ early):
 
 ## Performance rules
 
-Performance is Miril's main selling point (Kevin, 2026-12-16): the engine must
+Performance is Miril's main selling point (decided 2026-12-16): the engine must
 never be the bottleneck. Model compute is the only cost a request should pay,
 and everything around it is measured. These rules bind this slice and every
 later one.
@@ -447,7 +447,7 @@ Real-model tests are `#[ignore]` and documented in docs/API.md:
 - Every target in the performance table is met, or the miss is written down
   with its cause and the next step.
 
-## Needs Kevin
+## Open prerequisites
 
 - **Vulkan build tools.** The `vulkan` feature needs `glslc`, which this
   machine lacks (`glslangValidator` alone is not enough). `brew install

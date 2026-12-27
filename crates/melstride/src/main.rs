@@ -69,13 +69,13 @@ enum Cmd {
         /// ONNX Runtime library (omit to use the managed runtime)
         #[arg(long)]
         runtime: Option<PathBuf>,
-        /// WAV file (any rate/channels; resampled to 16 kHz mono)
+        /// WAV file (8–192 kHz, mono or multichannel; resampled to 16 kHz mono)
         #[arg(long)]
         wav: PathBuf,
     },
     /// Time /v1/audio/transcriptions on a running daemon (p50/p90/p95)
     Bench {
-        /// WAV file to upload (any rate/channels; resampled to 16 kHz mono)
+        /// WAV file to upload (8–192 kHz, mono or multichannel; resampled to 16 kHz mono)
         #[arg(long)]
         wav: PathBuf,
         /// Timed requests after one warm-up request

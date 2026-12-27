@@ -1,68 +1,59 @@
 # ![Melstride — Local-first audio inference](docs/assets/melstride.svg)
 
-**Melstride** is a local-first audio inference engine. Transcribe audio or [detect speech](docs/VAD.md) on your own hardware. Embed it in Rust,
-transcribe a WAV file from the command line, or share a loaded model across
-applications through an OpenAI-compatible transcription endpoint.
+**Melstride** is a local-first audio inference engine. Use it from the command
+line, from Rust, or through an OpenAI-compatible HTTP endpoint. The planned
+first release target is `v0.1.0-alpha.1`: Whisper and Parakeet transcription on
+Linux x86-64 CPUs.
 
-Run Whisper or Parakeet offline after downloading the weights. The server
-defaults to local-only inference. To opt into cloud transcription, configure
-a provider key and choose a [routing policy](docs/API.md).
+[Quickstart](docs/QUICKSTART.md) · [Agent prompt](#integrate-with-a-coding-agent) · [Rust](#rust-library) · [HTTP](#local-http) · [API reference](docs/API.md) · [Roadmap](docs/ROADMAP.md)
 
-[Quick start](#quick-start) · [Agent prompt](#integrate-with-a-coding-agent) · [Rust](#rust-library) · [HTTP](#local-http) · [API reference](docs/API.md) · [Roadmap](docs/ROADMAP.md)
+## Platform status
 
-**Platform support** · Linux CPU builds have been tested. Windows and macOS
-testing is scheduled. Build from source during the developer preview.
+- **Linux x86-64 CPU:** first packaged target. No packages are published yet.
+- **macOS and Windows:** CI is configured to build and test the workspace.
+  Packaged distributions and real-model inference are not yet validated.
 
 ## Quick start
 
-A plain `cargo build --locked --release` builds only Melstride. Add the runners
-you use. See [on-demand installation](docs/BACKENDS.md) for managed runners.
-
-For local transcription on Linux, install stable Rust, CMake, a C++ compiler, pkg-config, Clang
-with libclang, and Python 3. From the repository root, build the engine
-and its runner. The metadata command finds your Cargo output directory
-even if you use a shared build cache.
+Build from source. You need a current stable Rust toolchain, CMake, a C++
+compiler, pkg-config, Clang with libclang, and Python 3. From the source root:
 
 ```sh
 cargo build --locked --release -p melstride -p melstride-runner-transcribe
 target="$(cargo metadata --no-deps --format-version 1 |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 bin="$target/release"
-```
 
-Download Whisper Tiny once. Replace `speech.wav` with a local recording.
-
-```sh
 "$bin/melstride" pull whisper:tiny
 "$bin/melstride" run whisper:tiny speech.wav
 ```
 
-For repeated requests, start the local server and leave this terminal open.
-
-```sh
-"$bin/melstride" serve
-```
-
-For MP3 and FLAC input, rebuild the CLI with
-`cargo build --locked --release --features formats` and pass a local
-`.mp3` or `.flac` file to `melstride run`. Compressed inputs have a 128 MiB
-and ten-minute limit. The default build, VAD, HTTP uploads and benchmarks
-use WAV. See [runner packaging and offline checks](docs/BACKENDS.md#stage-linux-runners).
+Replace `speech.wav` with a local WAV recording. The language setting defaults
+to English; see [language and models](docs/QUICKSTART.md#language-and-models).
+The [quickstart](docs/QUICKSTART.md) also covers Parakeet, offline use and
+cleanup.
 
 ![Melstride transcribes WAV audio locally with Whisper or Parakeet by default. The HTTP server can optionally route audio to OpenAI. Both paths return text.](docs/assets/transcription.svg)
 
-The Rust library and CLI run locally. The HTTP server also supports cloud
-transcription when you enable cloud routing and supply an OpenAI API key.
+Transcription is local by default. The CLI and Rust library run locally. The
+HTTP server sends audio to OpenAI only if you enable cloud
+[routing](docs/API.md#configuration-configmelstrideconfigtoml) and supply an API
+key.
 
-Each local model runs in its own supervised process. For source builds, keep
-`melstride-runner-transcribe` beside the executable or set `runner_dir`
-under `[daemon]` to an absolute directory in `~/.config/melstride/config.toml`.
-Linux stores models in `~/.local/share/melstride/models` by default.
-Both paths respect XDG overrides.
+Optional features, not needed for transcription:
+
+- [Chat completions](docs/API.md#post-v1chatcompletions) through a local GGUF
+  model with the llama.cpp runner, or a configured provider. Chat routing also
+  defaults to `local_only`.
+- [Voice activity detection](docs/VAD.md) for complete clips with the ONNX
+  Runtime runner.
+
+Cloud runners and streaming VAD are planned, not available. See the
+[roadmap](docs/ROADMAP.md).
 
 ## Integrate with a coding agent
 
-Start the server above, then paste this prompt into your agent from your app's repository.
+Start the [local server](#local-http), then paste this prompt into your agent from your app's repository.
 
 ```text
 Add local WAV transcription to this project using Melstride.
@@ -82,7 +73,7 @@ with a local WAV file. Report any tests you could not run.
 ## Rust library
 
 Add a path dependency on `crates/melstride` and enable the Tokio runtime.
-Reuse the handle across utterances to keep the model loaded.
+Reuse the handle across clips to keep the model loaded.
 
 ```rust
 #[tokio::main]
@@ -94,25 +85,27 @@ async fn main() -> Result<(), melstride::MelstrideError> {
 }
 ```
 
+Pull the model first, and make the transcription runner available to your
+application. The [SDK quickstart](docs/QUICKSTART.md#rust-sdk) shows both.
+
 ## Local HTTP
 
-From another terminal, with the desktop profile running:
+Start the server and leave the terminal open:
+
+```sh
+"$bin/melstride" serve
+```
+
+From another terminal:
 
 ```sh
 curl --fail-with-body http://127.0.0.1:7342/v1/audio/transcriptions \
   -F model=whisper:tiny -F file=@speech.wav
 ```
 
-The desktop listener is unauthenticated on loopback. Other local processes
-can reach it. Linux clients can also use the per-user Unix socket at
-`$XDG_RUNTIME_DIR/melstride/melstride.sock`. The separate server profile
-requires an explicit bind and `MELSTRIDE_API_KEY`. Use TLS termination before
-network access. See the [API reference](docs/API.md) for supported request
-fields, model management, error responses and routing.
-
-## Local chat
-
-The optional [llama.cpp runner](docs/API.md#post-v1chatcompletions) serves downloaded GGUF models through the chat completions API, including streamed responses.
+The default desktop listener is unauthenticated on loopback, so other local
+processes and users can reach it. See the [API reference](docs/API.md) for the
+Unix socket, the authenticated server profile, request fields and errors.
 
 ## Development
 
@@ -123,9 +116,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-The real-model tests are opt-in. Inspect their fixtures before running.
-Use `melstride bench --model whisper:tiny --wav speech.wav -n 10` with the
-desktop daemon running to measure model and transport costs separately.
+Real-model tests are opt-in. Inspect their fixtures before running them.
 
 ## Credits and licensing
 

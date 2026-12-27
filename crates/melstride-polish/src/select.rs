@@ -8,10 +8,8 @@ use crate::{PassthroughBackend, PolishBackend, PolishBackendKind, create_polish_
 /// Probe whether an Ollama server is reachable at `host` (short timeout).
 pub fn ollama_reachable(host: &str) -> bool {
     let url = format!("{}/api/tags", host.trim_end_matches('/'));
-    ureq::get(&url)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_millis(500)))
-        .build()
+    crate::http_agent(&url, std::time::Duration::from_millis(500))
+        .get(&url)
         .call()
         .is_ok()
 }
@@ -28,10 +26,8 @@ struct OllamaModel {
 /// Fetch the models installed in the Ollama instance at `host`.
 fn fetch_ollama_models(host: &str) -> Vec<OllamaModel> {
     let url = format!("{}/api/tags", host.trim_end_matches('/'));
-    let body = match ureq::get(&url)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_millis(800)))
-        .build()
+    let body = match crate::http_agent(&url, std::time::Duration::from_millis(800))
+        .get(&url)
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
     {

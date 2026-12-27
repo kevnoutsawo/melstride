@@ -134,7 +134,10 @@ pub fn parse_keep_alive(s: &str) -> Result<KeepAlive, String> {
         return Ok(None);
     }
     if let Ok(secs) = s.parse::<f64>() {
-        return Ok(Some(Duration::from_secs_f64(secs)));
+        // f64 also parses "inf", "nan" and "1e100", which no Duration can hold.
+        return Duration::try_from_secs_f64(secs)
+            .map(Some)
+            .map_err(|_| bad());
     }
     let (mut total, mut rest) = (Duration::ZERO, s);
     if rest.is_empty() {
@@ -156,7 +159,10 @@ pub fn parse_keep_alive(s: &str) -> Result<KeepAlive, String> {
             "h" => n * 3600.0,
             _ => return Err(bad()),
         };
-        total += Duration::from_secs_f64(secs);
+        total = Duration::try_from_secs_f64(secs)
+            .ok()
+            .and_then(|d| total.checked_add(d))
+            .ok_or_else(bad)?;
         rest = &rest[unit_end..];
     }
     Ok(Some(total))
@@ -477,9 +483,11 @@ impl Scheduler {
                 info: e.info.clone(),
                 mem_mb: e.ram_mb.saturating_add(e.vram_mb),
                 in_use: !e.idle(),
-                expires_at: e
-                    .keep_alive
-                    .map(|ka| wall + (e.last_used + ka).saturating_duration_since(now)),
+                // An expiry past what the clock can represent is reported as never.
+                expires_at: e.keep_alive.and_then(|ka| {
+                    let idle_for = now.saturating_duration_since(e.last_used);
+                    wall.checked_add(ka.saturating_sub(idle_for))
+                }),
                 runner: e.provider.runner_info(),
             })
             .collect();
@@ -765,6 +773,61 @@ mod tests {
         for bad in ["", "5x", "m", "1.2.3s"] {
             assert!(parse_keep_alive(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn keep_alive_out_of_range_is_an_error_not_a_panic() {
+        let huge_hours = format!("{}h", "9".repeat(400)); // parses to f64 infinity
+        for bad in [
+            "inf",
+            "infinity",
+            "nan",
+            "1e100",
+            "1e400",
+            "99999999999999999999",
+            "99999999999999999999s",
+            "9999999999999999999h",
+            // Each term fits in a Duration, the sum does not.
+            "10000000000000000000s10000000000000000000s",
+            huge_hours.as_str(),
+        ] {
+            assert!(parse_keep_alive(bad).is_err(), "{bad:?}");
+        }
+        // Large but representable values stay accepted.
+        assert_eq!(
+            parse_keep_alive("10000000000000000000"),
+            Ok(Some(Duration::from_secs(10_000_000_000_000_000_000)))
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_keep_alive_never_expires_and_can_be_overridden() {
+        let (s, _) = sched(Some(Duration::MAX));
+        let a = model("a", 104);
+        use_once(&s, &a, Priority::Api).await.unwrap();
+        assert_eq!(s.resident()[0].expires_at, None);
+        assert_eq!(s.reap(), 0);
+
+        // A per-request override still replaces the default...
+        let hour = Some(Some(Duration::from_secs(3600)));
+        s.acquire(&a, PathBuf::new(), hour, Priority::Api)
+            .await
+            .map(drop)
+            .unwrap();
+        let left = s.resident()[0]
+            .expires_at
+            .unwrap()
+            .duration_since(SystemTime::now())
+            .unwrap();
+        assert!(left > Duration::from_secs(3500) && left <= Duration::from_secs(3600));
+
+        // ...and 0 still unloads right after the request.
+        let zero = Some(Some(Duration::ZERO));
+        s.acquire(&a, PathBuf::new(), zero, Priority::Api)
+            .await
+            .map(drop)
+            .unwrap();
+        assert!(names(&s).is_empty());
     }
 
     #[tokio::test]

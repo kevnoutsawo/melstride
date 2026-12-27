@@ -29,13 +29,19 @@ pub mod select;
 // ponytail: fixed cap; make it a config key if slow CPU-only users need longer.
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// HTTP agent for `url`. Loopback requests ignore the environment proxy, and
+/// don't follow redirects, which would otherwise leave the machine unproxied.
+fn http_agent(url: &str, timeout: std::time::Duration) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder().timeout_global(Some(timeout));
+    if is_loopback_url(url) {
+        config = config.proxy(None).max_redirects(0);
+    }
+    config.build().into()
+}
+
 /// POST request with the polish timeout applied.
 fn http_post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
-    agent.post(url)
+    http_agent(url, HTTP_TIMEOUT).post(url)
 }
 
 mod passthrough;
@@ -132,16 +138,12 @@ impl PolishBackendKind {
 
 /// `http(s)://localhost|127.x.y.z|[::1][:port][/...]`.
 pub fn is_loopback_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let authority = rest.split('/').next().unwrap_or_default();
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    // Same parser as ureq, so `http://localhost:1@remote` is judged by `remote`.
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
     };
+    let host = uri.host().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
@@ -263,6 +265,7 @@ mod tests {
         assert!(!ollama("http://localhost:11434", "glm-4.7:cloud").is_local());
         assert!(!ollama("http://gpu-box:11434", "phi3:mini").is_local());
         assert!(!ollama("http://127.0.0.1.evil.com", "phi3").is_local());
+        assert!(!ollama("http://localhost:1@evil.com", "phi3").is_local());
         assert!(PolishBackendKind::Passthrough.is_local());
         assert!(
             !PolishBackendKind::Cloud {
@@ -271,6 +274,60 @@ mod tests {
                 model: String::new()
             }
             .is_local()
+        );
+    }
+
+    /// Re-runs itself in a child process with a dead proxy in the environment,
+    /// so the variables can't leak into tests running in parallel.
+    #[test]
+    fn loopback_requests_ignore_env_proxy() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        const URL: &str = "MELSTRIDE_PROXY_TEST_URL";
+        if let Ok(url) = std::env::var(URL) {
+            assert!(select::ollama_reachable(&url));
+            assert_eq!(select::list_ollama_model_names(&url), ["m"]);
+            let chat = OllamaBackend::with_config(url, "m");
+            let reply = chat.polish("hi", &PolishContext::default()).unwrap();
+            assert_eq!(reply, "ok");
+            return;
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let body = r#"{"models":[{"name":"m"}],"response":"ok"}"#;
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::loopback_requests_ignore_env_proxy"])
+            .env(URL, url)
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
         );
     }
 

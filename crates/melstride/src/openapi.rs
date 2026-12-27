@@ -122,7 +122,7 @@ pub fn document() -> Value {
                 "requestBody": { "required": true, "content": { "multipart/form-data": { "schema": {
                     "type": "object",
                     "properties": {
-                        "file": { "type": "string", "contentMediaType": "audio/wav", "description": "WAV, any rate/channels; max [daemon] max_upload_mb" },
+                        "file": { "type": "string", "contentMediaType": "audio/wav", "description": "WAV, 8–192 kHz, mono or multichannel; max [daemon] max_upload_mb" },
                         "model": { "type": "string", "description": "name:tag; empty, `whisper-1` or `default` = routing default" },
                         "response_format": { "enum": ["json", "text", "verbose_json"], "default": "json" },
                         "keep_alive": { "type": "string", "description": "e.g. 5m, 0, -1" },

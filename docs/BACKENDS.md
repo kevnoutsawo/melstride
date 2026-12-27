@@ -53,7 +53,7 @@ package = {
     "bytes": runner.stat().st_size,
     "sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
 }
-catalog = {"engine": "0.1.0", "os": "linux", "arch": "x86_64",
+catalog = {"engine": "0.1.0-alpha.1", "os": "linux", "arch": "x86_64",
            "runners": {"transcribe": package}}
 Path(os.environ["MELSTRIDE_BACKEND_CATALOG"]).write_text(json.dumps(catalog))
 PY
@@ -110,10 +110,17 @@ release build with the required inference feature enabled. Use a new output
 directory each time. No step publishes files.
 
 ```sh
-bash scripts/package.sh ./runners transcribe onnx llama
+bash scripts/package_transcribe.sh ./runners
 python3 scripts/catalog.py ./runners --transcribe-v3 > local-catalog.json
 export MELSTRIDE_BACKEND_CATALOG="$PWD/local-catalog.json"
 ```
+
+For the alpha transcription binaries use the wrapper above with CMake 3.19+
+and GNU binutils. The wrapper excludes the Kestrel-derived segmenter from
+both variants and rejects unverified binaries. The generic packaging script
+and plain Cargo builds do not exclude it. Do not redistribute those builds.
+For Parakeet checkpoints with an integrated VAD head, inputs beyond one
+segment return an input-length error. Split longer recordings beforehand.
 
 The generated array pins each file by size and SHA-256 for the current
 workspace version. Local paths only work on machines with those files.
