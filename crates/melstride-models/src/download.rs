@@ -156,9 +156,6 @@ impl DownloadManager {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
 
-        let existing = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-        info!(model = %model.reference, url = %model.download_url, resume_from = existing, "downloading model");
-
         // ureq's default User-Agent is generic ("ureq/x.y"); nothing about the
         // user is sent. No global timeout: multi-GB bodies take minutes.
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -167,83 +164,29 @@ impl DownloadManager {
             .http_status_as_error(false)
             .build()
             .into();
-        let send = || {
-            let mut req = agent.get(&model.download_url);
-            if existing > 0 {
-                req = req.header("Range", &format!("bytes={existing}-"));
-            }
-            req.call()
-        };
-        // Socket reads with a timeout return EINTR on any signal (or a
-        // stop/continue) even under SA_RESTART; that is retryable, not fatal.
-        let mut retries = 3;
-        let response = loop {
-            match send() {
-                Err(ureq::Error::Io(e)) if e.kind() == ErrorKind::Interrupted && retries > 0 => {
-                    retries -= 1;
+        // Hold the same writer lock through every attempt, including backoff.
+        let mut delays = [1, 2, 4].into_iter();
+        let (hasher, downloaded) = loop {
+            match transfer(&agent, model, &partial, &progress, cancel) {
+                Ok(result) => break result,
+                Err(AttemptError::Stop(error)) => return Err(error),
+                Err(AttemptError::Retry(reason)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    let Some(seconds) = delays.next() else {
+                        return Err(DownloadError::Network(reason));
+                    };
+                    info!(model = %model.reference, seconds, "retrying interrupted model download");
+                    for _ in 0..seconds * 20 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(DownloadError::Cancelled);
+                        }
+                    }
                 }
-                r => break r.map_err(|e| DownloadError::Network(e.to_string()))?,
-            }
-        };
-        let status = response.status().as_u16();
-
-        let mut hasher = Sha256::new();
-        let (mut file, mut downloaded, total) = match status {
-            206 => {
-                // Resume: the digest must cover the bytes already on disk.
-                hash_file_into(&partial, &mut hasher).map_err(io_err)?;
-                let total = parse_content_range_total(header(&response, "Content-Range"));
-                let f = fs::OpenOptions::new()
-                    .append(true)
-                    .open(&partial)
-                    .map_err(io_err)?;
-                (Some(f), existing, total)
-            }
-            // The partial already holds the whole file.
-            416 if existing > 0 => {
-                hash_file_into(&partial, &mut hasher).map_err(io_err)?;
-                (None, existing, Some(existing))
-            }
-            200 => {
-                let total = header(&response, "Content-Length").and_then(|v| v.parse().ok());
-                (Some(fs::File::create(&partial).map_err(io_err)?), 0, total)
-            }
-            s => {
-                return Err(DownloadError::Network(format!(
-                    "HTTP {s} from {}",
-                    model.download_url
-                )));
             }
         };
-
-        if let Some(file) = file.as_mut() {
-            let mut reader = response.into_body().into_reader();
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(n) => n,
-                    // Retryable per `Read::read`'s contract (sha256 still
-                    // guards against any resulting corruption).
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(DownloadError::Network(e.to_string())),
-                };
-                if n == 0 {
-                    break;
-                }
-                file.write_all(&buf[..n]).map_err(io_err)?;
-                hasher.update(&buf[..n]);
-                downloaded += n as u64;
-                if let Some(cb) = &progress {
-                    cb(downloaded, total);
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    info!(model = %model.reference, bytes = downloaded, "download cancelled; partial kept");
-                    return Err(DownloadError::Cancelled);
-                }
-            }
-            file.sync_all().map_err(io_err)?;
-        }
-        drop(file); // Close before renaming or deleting on Windows.
 
         if let Some(expected) = &model.sha256 {
             let actual = hex::encode(hasher.finalize());
@@ -292,6 +235,112 @@ impl DownloadManager {
             Err(_) => DownloadStatus::Pending,
         }
     }
+}
+
+enum AttemptError {
+    Retry(String),
+    Stop(DownloadError),
+}
+
+impl From<DownloadError> for AttemptError {
+    fn from(error: DownloadError) -> Self {
+        Self::Stop(error)
+    }
+}
+
+fn transfer(
+    agent: &ureq::Agent,
+    model: &ModelInfo,
+    partial: &Path,
+    progress: &Option<ProgressCallback>,
+    cancel: &AtomicBool,
+) -> Result<(Sha256, u64), AttemptError> {
+    let existing = match fs::metadata(partial) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(io_err(e).into()),
+    };
+    info!(model = %model.reference, resume_from = existing, "downloading model");
+    let mut req = agent.get(&model.download_url);
+    if existing > 0 {
+        req = req.header("Range", &format!("bytes={existing}-"));
+    }
+    let response = req.call().map_err(|e| match e {
+        ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Io(_) => AttemptError::Retry(e.to_string()),
+        _ => DownloadError::Network(e.to_string()).into(),
+    })?;
+    let status = response.status().as_u16();
+
+    let mut hasher = Sha256::new();
+    let (mut file, mut downloaded, total) = match status {
+        206 => {
+            // Resume: the digest must cover the bytes already on disk.
+            hash_file_into(partial, &mut hasher).map_err(io_err)?;
+            let total = parse_content_range_total(header(&response, "Content-Range"));
+            let f = fs::OpenOptions::new()
+                .append(true)
+                .open(partial)
+                .map_err(io_err)?;
+            (Some(f), existing, total)
+        }
+        // The partial already holds the whole file.
+        416 if existing > 0 => {
+            hash_file_into(partial, &mut hasher).map_err(io_err)?;
+            (None, existing, Some(existing))
+        }
+        200 => {
+            let total = header(&response, "Content-Length").and_then(|v| v.parse().ok());
+            (Some(fs::File::create(partial).map_err(io_err)?), 0, total)
+        }
+        408 | 500 | 502 | 503 | 504 if header(&response, "Retry-After").is_none() => {
+            return Err(AttemptError::Retry(format!("HTTP {status}")));
+        }
+        s => {
+            return Err(
+                DownloadError::Network(format!("HTTP {s} from {}", model.download_url)).into(),
+            );
+        }
+    };
+
+    if let Some(file) = file.as_mut() {
+        let mut reader = response.into_body().into_reader();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                // Retryable per `Read::read`'s contract (sha256 still
+                // guards against any resulting corruption).
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(AttemptError::Retry(e.to_string())),
+            };
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(io_err)?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+            if let Some(cb) = &progress {
+                cb(downloaded, total);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                info!(model = %model.reference, bytes = downloaded, "download cancelled; partial kept");
+                return Err(DownloadError::Cancelled.into());
+            }
+        }
+        // A clean EOF can still be premature. Keep the prefix for Range.
+        if total.unwrap_or(model.size_bytes) > downloaded {
+            return Err(AttemptError::Retry(format!(
+                "incomplete body after {downloaded} bytes"
+            )));
+        }
+        file.sync_all().map_err(io_err)?;
+    }
+    drop(file); // Close before renaming or deleting on Windows.
+
+    Ok((hasher, downloaded))
 }
 
 fn io_err(e: std::io::Error) -> DownloadError {
@@ -391,12 +440,26 @@ mod tests {
     /// Minimal HTTP/1.1 file server. Honors `Range: bytes=N-` unless
     /// `ignore_range`; records each request's Range header.
     fn serve(ignore_range: bool) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        scripted(ignore_range, &[])
+    }
+
+    // Each action either truncates a valid body or returns an HTTP error.
+    #[derive(Clone, Copy)]
+    enum Action {
+        Cut(usize),
+        Status(u16),
+    }
+
+    fn scripted(
+        ignore_range: bool,
+        actions: &'static [Action],
+    ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/m/model.bin", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (index, stream) in listener.incoming().enumerate() {
                 let mut stream = stream.unwrap();
                 let mut range = None;
                 for line in BufReader::new(&stream).lines() {
@@ -409,6 +472,14 @@ mod tests {
                     }
                 }
                 log.lock().unwrap().push(range.map(|r| r.to_string()));
+                let limit = match actions.get(index) {
+                    Some(Action::Status(code)) => {
+                        write!(stream,"HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    Some(Action::Cut(n)) => *n,
+                    None => BODY.len(),
+                };
                 let head = match range.filter(|_| !ignore_range) {
                     Some(start) if start >= BODY.len() => {
                         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n"
@@ -428,7 +499,7 @@ mod tests {
                     Some(s) => s,
                     None => 0,
                 };
-                stream.write_all(&BODY[start..]).unwrap();
+                stream.write_all(&BODY[start..limit]).unwrap();
             }
         });
         (url, seen)
@@ -438,6 +509,70 @@ mod tests {
         let d = std::env::temp_dir().join(format!("melstride-dl-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn interrupted_download_retries_with_exact_offset() {
+        for ignore_range in [false, true] {
+            let (url, seen) = scripted(ignore_range, &[Action::Cut(10)]);
+            let dm = DownloadManager::new(tmp_dir(&format!("retry-{ignore_range}")));
+            let m = test_model(&url, Some(sha(BODY)), BODY.len() as u64);
+            assert_eq!(fs::read(dm.download(&m, None).unwrap()).unwrap(), BODY);
+            assert_eq!(*seen.lock().unwrap(), vec![None, Some("10".into())]);
+            dm.delete(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_budget_keeps_partial_for_next_pull() {
+        use Action::*;
+        let (url, seen) = scripted(false, &[Cut(8), Status(503), Cut(16), Status(502)]);
+        let dm = DownloadManager::new(tmp_dir("retry-budget"));
+        let m = test_model(&url, Some(sha(BODY)), BODY.len() as u64);
+        assert!(matches!(
+            dm.download(&m, None),
+            Err(DownloadError::Network(_))
+        ));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("8".into()), Some("8".into()), Some("16".into())]
+        );
+        assert_eq!(fs::read(dm.partial_path(&m)).unwrap(), &BODY[..16]);
+        assert!(!dm.model_path(&m).exists());
+        assert_eq!(fs::read(dm.download(&m, None).unwrap()).unwrap(), BODY);
+        dm.delete(&m).unwrap();
+    }
+
+    #[test]
+    fn permanent_http_error_stops_after_one_request() {
+        let (url, seen) = scripted(false, &[Action::Status(404)]);
+        let dm = DownloadManager::new(tmp_dir("no-retry"));
+        let m = test_model(&url, Some(sha(BODY)), BODY.len() as u64);
+        assert!(matches!(
+            dm.download(&m, None),
+            Err(DownloadError::Network(_))
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cancellation_during_backoff_prevents_another_request() {
+        let (url, seen) = scripted(false, &[Action::Status(503)]);
+        let dm = DownloadManager::new(tmp_dir("backoff"));
+        let m = test_model(&url, Some(sha(BODY)), BODY.len() as u64);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| dm.download_cancellable(&m, None, &cancel));
+            while seen.lock().unwrap().is_empty() && !task.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                task.join().unwrap(),
+                Err(DownloadError::Cancelled)
+            ));
+        });
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]
