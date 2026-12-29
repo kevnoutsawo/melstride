@@ -4,10 +4,14 @@ Melstride runs transcription in a separate **runner** process that your app
 launches and talks to over pipes. Embedding ships three things: your app
 (linked to the SDK), the runner executable, and a pulled model.
 
-Release `v0.1.0-alpha.1` provides CPU CLI and runner builds for Linux x64 and
-Windows x64. macOS arm64 is in staging and not released. Rust apps depend on
-the [`melstride`](https://crates.io/crates/melstride) crate; the Python, Node
-and C bindings are built locally from this checkout.
+Release `v0.1.0-alpha.1` provides unsigned CPU CLI and runner builds for Linux
+x64, Windows x64, and macOS arm64 (Apple Silicon). The unsigned macOS Apple
+Silicon tarball (`melstride-v0.1.0-alpha.1-macos-arm64.tar.gz`) includes both
+the CLI (`melstride`) and the transcription runner
+(`melstride-runner-transcribe`). Rust apps can depend directly on the published
+[`melstride`](https://crates.io/crates/melstride) crate (`=0.1.0-alpha.1`); the
+C, Python, and Node.js bindings require building `melstride_ffi` separately
+from `bindings/c` in this checkout.
 
 ## Pick an integration
 
@@ -43,8 +47,10 @@ Upgrade the crate and runner together; they must share a protocol version.
 
 ## C ABI
 
-`bindings/c` is an independent Cargo workspace, so build it with
-`--manifest-path`. Its output directory may be configured, so ask Cargo:
+Release archives ship only the CLI and runner, not `melstride_ffi`.
+`bindings/c` is an independent Cargo workspace, so build the FFI library
+separately with `--manifest-path`. Its output directory may be configured, so
+ask Cargo:
 
 ```sh
 cargo build --release --manifest-path bindings/c/Cargo.toml
@@ -102,10 +108,10 @@ credit).
 ## Windows and signing
 
 Target machines need the Microsoft Visual C++ Redistributable (x64); without
-it the runner and `melstride_ffi.dll` may fail to start. Releases are
-not guaranteed to be signed, and SHA-256 detects damage, not authorship.
-Authenticode-sign your
-app, DLL and runner to avoid SmartScreen warnings. On macOS, sign every
+it the runner and `melstride_ffi.dll` may fail to start. Release
+`v0.1.0-alpha.1` binaries — including the macOS Apple Silicon tarball — are
+unsigned, and SHA-256 detects damage, not authorship. Authenticode-sign your
+Windows app, DLL and runner to avoid SmartScreen warnings. On macOS, sign every
 Mach-O inside-out with your Developer ID, enable the hardened runtime, notarize
 and staple. Re-test after signing. The runner runs with your users' rights, so
 install it where only your installer and administrators can write.

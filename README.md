@@ -11,7 +11,15 @@ release target is `v0.1.0-alpha.1`: Whisper and Parakeet transcription on CPU.
 ## Platform status
 
 - **Prerelease:** [`v0.1.0-alpha.1` on GitHub](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)
-  provides CPU builds for Windows x64 and Linux x64. macOS arm64 is in staging.
+  provides unsigned CPU builds for Linux x64, Windows x64, and macOS arm64
+  (Apple Silicon). The macOS Apple Silicon tarball
+  (`melstride-v0.1.0-alpha.1-macos-arm64.tar.gz`) includes both the CLI
+  (`melstride`) and the transcription runner (`melstride-runner-transcribe`).
+- **Embedding:** the [`melstride`](https://crates.io/crates/melstride) Rust
+  crate (`=0.1.0-alpha.1`) is available on crates.io. C, Python, and Node.js
+  bindings use the `melstride_ffi` C ABI library, which is built separately
+  from `bindings/c` in this checkout. See
+  [Embedding Melstride in your app](docs/EMBEDDING.md).
 - **Source build:** see [Quick start](#quick-start).
 
 ## Quick start
@@ -73,7 +81,8 @@ with a local WAV file. Report any tests you could not run.
 
 ## Rust library
 
-Add a path dependency on `crates/melstride` and enable the Tokio runtime.
+Depend on [`melstride`](https://crates.io/crates/melstride) (`=0.1.0-alpha.1`)
+— or a path dependency on `crates/melstride` — and enable the Tokio runtime.
 Reuse the handle across clips to keep the model loaded.
 
 ```rust
@@ -87,7 +96,8 @@ async fn main() -> Result<(), melstride::MelstrideError> {
 ```
 
 Pull the model first, and make the transcription runner available to your
-application. The [SDK quickstart](docs/QUICKSTART.md#rust-sdk) shows both.
+application. See [Embedding Melstride in your app](docs/EMBEDDING.md) and the
+[SDK quickstart](docs/QUICKSTART.md#rust-sdk).
 
 ## Local HTTP
 
