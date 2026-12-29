@@ -48,6 +48,20 @@ EXCERPTS = {
 }
 # These name their copyright holders in source headers, not in a license file.
 HEADER_COPYRIGHTS = {"ring"}
+APACHE_SELECTED_LABEL = "LICENSE (Apache-2.0, selected)"
+# Crates whose published tarballs omit their license file, pinned by exact
+# (name, version) and expected SPDX expression; any change fails closed.
+OBJC2_NOTICES = (
+    "Zlib OR Apache-2.0 OR MIT",
+    (
+        ("docs/notices/objc2.md (upstream LICENSE.md)", Path("docs/notices/objc2.md")),
+        (APACHE_SELECTED_LABEL, Path("LICENSE")),
+    ),
+)
+BUNDLED_LICENSES = {
+    ("objc2-core-foundation", "0.3.2"): OBJC2_NOTICES,
+    ("objc2-io-kit", "0.3.2"): OBJC2_NOTICES,
+}
 
 
 def run(*command):
@@ -118,6 +132,25 @@ def crate_texts(package):
     for path in files:
         label = path.relative_to(root) if path.is_relative_to(root) else path.name
         yield Path(label).as_posix(), read(path)
+    if not files and (entry := BUNDLED_LICENSES.get((name, package["version"]))):
+        expected_license, bundled = entry
+        if package.get("license") != expected_license:
+            sys.exit(
+                f"notices.py: {name} {package['version']} license "
+                f"{package.get('license')!r} != {expected_license!r}"
+            )
+        for label, relpath in bundled:
+            try:
+                text = read(ROOT / relpath)
+            except OSError as error:
+                sys.exit(f"notices.py: missing bundled notice {relpath}: {error}")
+            if not text:
+                sys.exit(f"notices.py: empty bundled notice {relpath}")
+            if label == APACHE_SELECTED_LABEL and (
+                "Apache License" not in text or "Version 2.0, January 2004" not in text
+            ):
+                sys.exit(f"notices.py: {relpath} is not Apache-2.0 license text")
+            yield label, text
     for file, first, last in EXCERPTS.get(name, ()):
         try:
             yield f"{file} (excerpt)", excerpt(read(root / file), first, last)
@@ -151,7 +184,10 @@ def render(packages, std, rustc, lock_hash, target=TARGET):
         source = f"https://crates.io/crates/{package['name']}/{package['version']}"
         if not (package["source"] or "").startswith("registry+"):
             source = package["source"]
-        rows.append(f"| [{title}]({source}) | {package['license'] or 'see text'} |")
+        license_label = package["license"] or "see text"
+        if any(label == APACHE_SELECTED_LABEL for label, _ in texts):
+            license_label = f"Apache-2.0 (selected from {license_label})"
+        rows.append(f"| [{title}]({source}) | {license_label} |")
     if missing:
         sys.exit(f"notices.py: no license text shipped by: {', '.join(missing)}")
     for label, text in std:

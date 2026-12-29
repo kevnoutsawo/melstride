@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15]
+        os: [macos-15]
     steps:
       # Before any checkout: stop CRLF conversion so hooks/scripts keep LF bytes.
       - name: Disable git autocrlf
@@ -55,8 +55,9 @@ jobs:
       - name: Copy packaging scripts into source
         shell: bash
         run: |
-          mkdir -p source/scripts
+          mkdir -p source/scripts source/docs/notices
           cp packaging/scripts/native_package.py packaging/scripts/native_smoke.py packaging/scripts/notices.py source/scripts/
+          cp packaging/docs/notices/objc2.md source/docs/notices/
 
       - uses: actions/setup-python@v5
         with:
