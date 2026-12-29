@@ -1,9 +1,9 @@
-name: native-alpha
+name: native-fallback
 
 on:
   push:
     branches:
-      - release/native-alpha
+      - release/native-arm64-26
       - release/verify-native-alpha
 
 permissions:
@@ -13,16 +13,17 @@ env:
   RELEASE_TAG: v0.1.0-alpha.1
   SOURCE_SHA: b357b98766923d439749e1ace941a456f36be284
   PYTHONUTF8: "1"
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/release/native-alpha'
+    if: github.ref == 'refs/heads/release/native-arm64-26'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-26]
     steps:
       # Before any checkout: stop CRLF conversion so hooks/scripts keep LF bytes.
       - name: Disable git autocrlf
@@ -114,7 +115,7 @@ jobs:
         include:
           - os: windows-2022
             asset: melstride-v0.1.0-alpha.1-windows-x86_64.zip
-          - os: macos-15
+          - os: macos-26
             asset: melstride-v0.1.0-alpha.1-macos-arm64.tar.gz
     steps:
       - name: Checkout packaging scripts (current branch)
