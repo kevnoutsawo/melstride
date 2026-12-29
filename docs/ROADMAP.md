@@ -104,10 +104,32 @@ should never have to install ONNX Runtime or llama.cpp.
   runners across models offline. HTTP inference cannot install executables.
 - [x] Read backend pins from the engine build or an explicit local catalog.
   Keep file locks, size checks, SHA-256 verification and atomic activation.
-- [ ] For the first packaged target, add reviewed HTTPS release URLs, sizes
-  and SHA-256 digests to `crates/melstride/backends.json`. Use Melstride releases
-  for custom runners and official upstream releases for compatible libraries.
-  Verify a clean first pull and offline reuse before shipping that target.
+- [x] Embed pinned runner URLs, sizes and digests in the Linux release CLI.
+  Keep the source catalog empty. Validate first pull and offline reuse.
+
+## Model distribution policy
+
+Keep one `melstride pull name:tag` interface across inference engines.
+Expand the range of models by task, language, hardware cost and measured
+quality. A new model should reuse an existing runner whenever possible.
+
+- **Weights:** prefer the publisher's Hugging Face repository, official release
+  or another trusted upstream source. For converted weights, credit the
+  converter and the original model. Record the license, exact version, size,
+  SHA-256 and compatible runtime. Verify the bytes before installation.
+- **Runners:** distribute Melstride-specific executables through Melstride
+  releases. Prefer official upstream distributions for compatible runtime
+  libraries. Keep native code installation separate from model downloads.
+- **Mirrors:** host weights only when redistribution is permitted and a
+  concrete need, such as an unavailable conversion or disappearing upstream
+  artifact, is documented with provenance and an update owner.
+
+Today all built-in weight URLs are pinned to Hugging Face revisions.
+Other hosts need equivalent source checks. ONNX clip VAD currently takes
+a local model path. Prioritize catalog support for multi-file models,
+tokenizers and ONNX graphs before advertising them as one-command pulls.
+Validate real audio, memory, latency and offline reuse on the target hardware.
+See [model candidates](MODELS.md) for the research list.
 
 ## Distribution backlog
 

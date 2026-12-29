@@ -360,6 +360,11 @@ dictation priority so the first request pays `load = 0 ms`.
 only when nothing local is available, `cloud` uses cloud providers only. There is never a
 silent fallback from local to cloud.
 
+Optional metered OpenAI transcription requires setting `MELSTRIDE_ASR_API_KEY`,
+configuring `[daemon.routing]` with `transcribe = "cloud"`, and restarting the
+daemon. Once enabled, `GET /v1/models` advertises `openai-whisper-api`; pass
+that explicit model ID to `POST /v1/audio/transcriptions`.
+
 Environment: `TRANSCRIBE_*` variables are forwarded to `melstride-runner-transcribe`.
 `RUST_LOG=melstride=debug` for verbose logs.
 

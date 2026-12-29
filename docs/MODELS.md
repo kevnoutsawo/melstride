@@ -160,7 +160,10 @@ Draft picks; confirm each with `melstride bench` on a machine of that tier.
 2. Run it through a real runner (transcribe.cpp, sherpa-onnx or ggml).
 3. Measure it with `melstride bench` on a machine of the target tier and set
    `min_tier` from the result.
-4. Pin the Hugging Face commit and the SHA-256 of every file.
+4. Pin every file by exact SHA-256 and byte size from either a pinned Hugging
+   Face commit or (planned) an explicit versioned GitHub release asset URL.
+   Because release tags can move, integrity relies on the pinned SHA-256 and
+   size rather than assuming tag URLs never change.
 
 ## Main sources
 

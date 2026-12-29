@@ -38,6 +38,10 @@ exclude the runner. Start with Tiny to test the integration.
 | `parakeet:0.6b-v3` | 740 MB | Q8, automatic language selection across 25 European languages |
 | `parakeet:0.6b-v3-q4` | 485 MB | Q4, smaller weights for the same languages |
 
+Melstride downloads the weights directly from Hugging Face at the revision
+pinned in the registry and verifies SHA-256. The CPU runner is a separate
+download from Melstride's GitHub release. Neither download sends your WAV.
+
 Run `./melstride ls` for licenses and hardware fit. The list also includes
 chat models that need a separate runner. Use `GET /v1/models` to discover
 models the running service advertises.

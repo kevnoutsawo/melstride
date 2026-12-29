@@ -78,6 +78,7 @@ Only then POST /v1/audio/transcriptions as multipart/form-data with
 file (WAV bytes, filename speech.wav), model, response_format=json.
 Return the string in the JSON text field. Set explicit timeouts.
 Handle unavailable server, missing model, invalid WAV and timeouts.
+Handle 413 (default 25 MiB multipart limit) and overlong WAV rejections.
 Never log audio or transcripts. Never switch providers automatically.
 Mock success and failure. Assert no upload for missing, remote, chat or
 incomplete model entries. Test against a running local server if available.
@@ -115,6 +116,8 @@ Pull the model first, and make the transcription runner available to your
 application. The [SDK quickstart](docs/QUICKSTART.md#rust-sdk) shows both.
 
 ## Development
+
+Requires Rust 1.89+ and the prerequisites in [Build from source](docs/QUICKSTART.md#build-from-source).
 
 ```sh
 cargo fmt --all -- --check
