@@ -60,7 +60,7 @@ jobs:
           cp packaging/scripts/native_package.py packaging/scripts/native_smoke.py packaging/scripts/notices.py source/scripts/
           cp packaging/docs/notices/objc2.md source/docs/notices/
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -123,7 +123,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
