@@ -121,11 +121,11 @@ shape for `/v1/*` and the Ollama shape for `/api/*`.
 
 ```sh
 curl -s $U/healthz
-# {"fingerprint":"3326186431f2c056","profile":"desktop","status":"ok","tier":"T1","version":"0.1.0-alpha.1"}
+# {"fingerprint":"3326186431f2c056","profile":"desktop","status":"ok","tier":"T1","version":"0.1.0-alpha.2"}
 ```
 
 `tier` is the hardware tier (T0–T4, see `docs/ROADMAP.md`). `fingerprint`
-identifies the hardware (not its load) and keys future auto-tune results.
+identifies the hardware (not its load) and keys auto-tune results.
 
 ### `GET /openapi.json`
 
@@ -153,7 +153,7 @@ Multipart form, OpenAI-compatible.
 | Field | Default | Notes |
 |---|---|---|
 | `file` | required | WAV only in this build (PCM or float, 8–192 kHz, downmixed and resampled to 16 kHz mono). Maximum two hours up to 48 kHz, then 345,600,000 input frames (30 minutes at 192 kHz). Upload size limits still apply. |
-| `model` | routing default | `parakeet:0.6b-v3` (Parakeet TDT 0.6B v3 by NVIDIA, CC-BY-4.0), `parakeet:0.6b-v3-q4`, `whisper:tiny`, a legacy id, or `""`/`whisper-1`/`default` for the default |
+| `model` | routing default | `parakeet:0.6b-v3` (Parakeet TDT 0.6B v3 by NVIDIA, CC-BY-4.0), `parakeet:0.6b-v3-q4`, `whisper:tiny`, a legacy id, or `""`/`whisper-1`/`default` for the default. Other registry references (see `melstride ls`) resolve the same way; 18 of the 26 transcription entries are experimental and no HTTP claim is made for them (see [MODELS.md](MODELS.md)) |
 | `response_format` | `json` | `json`, `text`, `verbose_json` |
 | `language` | `[general] language` | ISO 639-1 code supported by the chosen model (`400` with supported list otherwise), or `auto` to detect. Multilingual Whisper forces the requested code (or auto-detects on `auto`; 99 languages on `tiny`–`medium`, 100 including `yue` on `large-v3`/`large-v3-turbo`, enforced at runtime). Parakeet TDT 0.6B v3 supports 25 European languages automatically (`can_force_language: false`): a listed code is accepted as a hint, and `transcribe.cpp` 0.6.0 leaves response `language` empty because the model emits no language-ID token |
 | `keep_alive` | `[daemon] keep_alive` | `5m`, `30s`, `1h30m`, `0` (unload after this request), `-1` (never unload) |

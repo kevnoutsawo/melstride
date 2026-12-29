@@ -11,6 +11,7 @@ mod local;
 mod thread_profile;
 mod vad;
 pub use local::LocalTranscriber;
+pub use melstride_core::capability::{TranscribeSession, TranscriptEvent};
 pub use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};
 pub use vad::LocalVad;
 

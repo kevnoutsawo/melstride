@@ -1,9 +1,13 @@
 # Binary licensing
 
 This page covers the Linux x86_64 CPU builds of `melstride` and
-`melstride-runner-transcribe` with default features. Other platforms, features
-and runners need their own review. It is an engineering inventory, not legal
-advice.
+`melstride-runner-transcribe` with default features. Other features and runners
+need their own review. The manual inventory below was compiled for Linux. The
+generator (`scripts/notices.py`) also writes notices for the Windows x86_64 and
+macOS arm64 archive builds, adding `docs/notices/objc2.md` for the two `objc2`
+crates on macOS; review that output before shipping those archives. Every
+release archive and Linux download set carries `LICENSE`, `NOTICE` and
+`THIRD_PARTY_NOTICES.md`. It is an engineering inventory, not legal advice.
 
 Melstride itself is Apache-2.0. See `LICENSE` and `NOTICE`.
 
@@ -50,7 +54,10 @@ GPU backends are off. Setting `TRANSCRIBE_DIR` or extra CMake options can change
 this and makes the inventory invalid.
 
 Model weights are separate downloads with their own licenses. They are not in
-these binaries or in the notices.
+these binaries or in the notices. Licences recorded in the manifest for the 18
+experimental entries are MIT (Moonshine, GigaAM), Apache-2.0 (Cohere
+Transcribe 2, Voxtral Realtime) and OpenMDW-1.1 (Nemotron ASR); Parakeet needs
+CC-BY-4.0 credit. See [MODELS.md](MODELS.md).
 
 ## Native source review
 
@@ -66,7 +73,9 @@ The stock transcribe.cpp 0.6.0 runner includes a long-form Parakeet
 segmenter ported from Kestrel 0.9.1. Redistribution terms for the port
 remain unconfirmed. The alpha packaging wrapper omits the source and
 header, removes references in a build-local translation unit and rejects
-binaries exposing the original segmentation symbols. Review each new
+binaries exposing the original segmentation symbols. The Windows and macOS
+packaging script (`scripts/native_package.py`) applies the same omission with
+`scripts/omit_kestrel.cmake` and checks the built runner. Review each new
 upstream revision and verify both packages before release. A standard
 Cargo build is for development only.
 

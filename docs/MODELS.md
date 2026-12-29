@@ -12,12 +12,62 @@ decisive claims checked against the primary pages (model cards, LICENSE files,
 runtime READMEs). The **Check** column says which:
 
 - **Verified**: licence and runtime support read on the primary page today.
+  This is a **paper check, not a run**: it says nothing about whether the model
+  was executed. Run status is in the experimental section below.
 - **Partly**: runtime support verified (it is in the transcribe.cpp or
   sherpa-onnx model list); the licence or numbers come from the draft.
 - **Draft**: from the research draft only. Check before adding.
 
-Speed and latency figures are vendor numbers unless marked measured. Nothing
-enters the registry until we measure it with `melstride bench`.
+Speed and latency figures are vendor numbers unless marked measured. The target
+rule is still to measure with `melstride bench` before an entry is trusted, but
+the 18 entries added on 2026-12-29 (next section) are in the registry **before**
+that measurement and are explicitly experimental. Release notes:
+[RELEASE_NOTES.md](../RELEASE_NOTES.md).
+
+## Experimental catalog entries (18, added 2026-12-29)
+
+The registry gained 18 `transcribe.cpp` v0.6.0 GGUF entries across 6 families
+(list and pins: `crates/melstride-models/provenance.toml`, `manifest.toml`).
+With the 6 Whisper and 2 Parakeet entries that were already there, it now holds
+**26 transcription variants**; the registry also lists 5 chat models.
+**All 18 new entries are experimental and explicit opt-in** through the
+`melstride ls` listing; this page is the status list. Six were run on real audio (one short clip, Linux
+CPU, i7-1255U; final transcript matched offline where streaming was run). The
+other 12 are metadata only: licence, size, SHA-256 and pinned Hugging Face
+commit were read from public pages, but no audio was run. `min_tier`, accuracy and speed tiers are unmeasured
+estimates. Do not treat "In registry" as "works".
+
+| Family | Entries | Status |
+|---|---|---|
+| Moonshine | `moonshine-tiny` (Q8_0), `moonshine-base` (Q8_0) | `moonshine-tiny`: real audio. `moonshine-base`: metadata only |
+| Moonshine streaming | `-tiny` (Q8_0), `-small`, `-medium` | `-tiny`: real audio + native streaming, final matched offline (see [STREAMING.md](STREAMING.md)). `-small`, `-medium`: metadata only |
+| GigaAM | `gigaam-v4-e2e-rnnt-q4`, `gigaam-v4-e2e-rnnt`, `gigaam-multilingual-v2-e2e-rnnt` | `-v4-e2e-rnnt-q4`: real audio. Others: metadata only |
+| Cohere Transcribe 2 | `cohere-transcribe-2.0-nano-q4`, `-nano`, `cohere-transcribe-2.0-q4`, `cohere-transcribe-2.0` | `-nano-q4`: real audio. Others: metadata only |
+| Nemotron ASR | `nemotron-labs-unified-asr-0.6b-q4`, `-0.6b`, `nemotron-3.5-asr-streaming-0.6b-q4`, `-0.6b` | `nemotron-3.5-asr-streaming-0.6b-q4`: real audio + native streaming, final matched offline. Others: metadata only |
+| Voxtral Realtime | `voxtral-mini-4b-realtime-q4`, `voxtral-mini-4b-realtime` | `-q4`: real audio + native streaming on CPU, final matched offline, **not realtime** on this hardware. Unquantised: metadata only |
+
+Pull references (`melstride pull NAME`): `moonshine:tiny`, `moonshine:base`,
+`moonshine-streaming:tiny|small|medium`, `gigaam:v4-q4`, `gigaam:v4`,
+`gigaam:multilingual-v2`, `cohere:2.0-nano-q4`, `cohere:2.0-nano`,
+`cohere:2.0-q4`, `cohere:2.0`, `nemotron:unified-0.6b-q4`,
+`nemotron:unified-0.6b`, `nemotron:3.5-0.6b-q4`, `nemotron:3.5-0.6b`,
+`voxtral-realtime:4b-q4` and `voxtral-realtime:4b`.
+
+Real-audio entries (6): `moonshine-tiny`, `moonshine-streaming-tiny`,
+`gigaam-v4-e2e-rnnt-q4`, `cohere-transcribe-2.0-nano-q4`,
+`nemotron-3.5-asr-streaming-0.6b-q4`, `voxtral-mini-4b-realtime-q4`. Native
+streaming was run on three: `moonshine-streaming-tiny`, the Nemotron 3.5 Q4 and
+the Voxtral Q4; on each, the **final** transcript matched offline (partials
+were not compared). Timings (one clip, i7-1255U CPU) are in
+[STREAMING.md](STREAMING.md): Moonshine streaming tiny first partial 759-768 ms
+and Nemotron 3.5 Q4 1293 ms, both with final lag under 300 ms; Voxtral Q4 first
+partial 5717 ms, final lag 12846 ms, offline 19176 ms, so it is not realtime
+on this CPU. No accuracy (WER) claims. Nothing is claimed for other OSes, GPUs
+or the other 12. Streaming capability noted for Moonshine small/medium comes
+from upstream documentation and is untested here. The 18 entries are new in
+`v0.1.0-alpha.2`; the earlier `v0.1.0-alpha.1` does not include them.
+Every one is experimental: no entry carries a support claim beyond what this
+section records.
 
 ## The three models asked about
 
@@ -31,27 +81,34 @@ enters the registry until we measure it with `melstride bench`.
 
 | Model | Licence | Runner | Lowest tier | Good for | Verdict | Check |
 |---|---|---|---|---|---|---|
-| Moonshine streaming tiny / small / medium (34M / 123M / 245M) | MIT | transcribe.cpp, sherpa-onnx | T0 / T1 / T2 | Low-latency English dictation (80 ms lookahead) | Add | Verified (English only) |
-| Nemotron 3.5 ASR streaming 0.6B | OpenMDW-1.1 (permissive, no caps) | transcribe.cpp | T1 | Streaming, 35–40 locales, punctuation | Add | Verified; CPU speed is draft |
-| Parakeet TDT 0.6B v3 | CC-BY-4.0 | transcribe.cpp, sherpa-onnx | T1 | Fast batch, 25 European languages | Add (Phase 5 default) | Verified |
+| Moonshine tiny / base (27M / 62M, English) | MIT | transcribe.cpp | T0 | Ultra-lightweight English offline transcription (35–77 MB Q8_0) | In registry, experimental (tiny: real audio on Linux CPU; base: metadata only) | Licence verified (English only, 2026-12-29) |
+| Moonshine streaming tiny / small / medium (44M / 140M / 266M) | MIT | transcribe.cpp, sherpa-onnx | T0 / T1 / T2 (unmeasured) | Low-latency English dictation (80 ms lookahead; one-shot + streaming) | In registry, experimental (tiny: real audio on Linux CPU, native streaming, final matched offline; small, medium: metadata only) | Licence verified (English only, 2026-12-29) |
+| Nemotron Labs Unified ASR 0.6B | OpenMDW-1.1 (permissive, no caps) | transcribe.cpp | T0 (Q4) / T1 (Q8) (unmeasured) | Fast unified offline/streaming, 25 European languages, punctuation | In registry, experimental, metadata only | Licence verified (2026-12-29) |
+| Nemotron 3.5 ASR streaming 0.6B | OpenMDW-1.1 (permissive, no caps) | transcribe.cpp | T0 (Q4) / T1 (Q8) (unmeasured) | Cache-aware streaming + offline, 28 languages (32 locales), punctuation | In registry, experimental (Q4: real audio on Linux CPU, native streaming, final matched offline; Q8: metadata only) | Licence verified (2026-12-29) |
+| Parakeet TDT 0.6B v3 | CC-BY-4.0 | transcribe.cpp, sherpa-onnx | T0 (Q4) / T1 (Q8) | Fast batch, 25 European languages | In registry | Verified |
 | Parakeet TDT 0.6B v2 | CC-BY-4.0 | transcribe.cpp | T1 | Fast batch, English | Add | Partly |
-| Cohere Transcribe 2.0 Nano (450M) / 2.0 (2B) | Apache-2.0, not gated | transcribe.cpp | T1 / T2 | Most accurate batch model, 14 languages | Add | Verified |
+| Cohere Transcribe 2.0 Nano (456M) / 2.0 (2.1B) | Apache-2.0, not gated | transcribe.cpp | T0 (Nano Q4) / T1 (Nano Q8) / T2 (2B) | Most accurate batch model, 14 languages, 10 ms word timestamps | In registry, experimental (Nano Q4: real audio on Linux CPU; others: metadata only) | Licence verified (2026-12-29) |
 | Qwen3-ASR 0.6B / 1.7B | Apache-2.0 | transcribe.cpp | T1 / T2 | 52 languages and dialects, strong on CJK | Add | Partly |
 | Granite Speech 5.0 470M TurboCTC | Apache-2.0 (**not** the `-nc` sibling, which is CC-BY-NC-SA) | transcribe.cpp | T1 | Fast batch | Add | Partly |
 | Canary 180M-Flash / 1B-v2 | CC-BY-4.0 | transcribe.cpp | T1 | Speech translation, European languages | Add | Partly |
-| Voxtral Mini 4B Realtime | Apache-2.0 | transcribe.cpp | T2 | Multilingual streaming on a GPU | Add | Partly |
-| GigaAM v4 | MIT | transcribe.cpp | T1 | Russian | Add | Partly |
+| Voxtral Mini 4B Realtime 2602 | Apache-2.0 | transcribe.cpp | T2 (Q4) / T3 (Q8) | Multilingual streaming & one-shot on a GPU, 13 languages | In registry, experimental (Q4: real audio and native streaming on Linux CPU, final matched offline, not realtime there; Q8 and GPU path: untested) | Licence verified (2026-12-29) |
+| GigaAM v4 E2E RNN-T / Multilingual v2 | MIT | transcribe.cpp | T0 (v4 Q4) / T1 (v4 Q8, Multilingual v2) | Russian + English (v4) and 21 languages (Multilingual v2), Zapformer | In registry, experimental (v4 Q4: real audio on Linux CPU; others: metadata only) | Licence verified (2026-12-29) |
 | MOSS-Transcribe-Diarize (0.9B) | Apache-2.0 | transcribe.cpp | T2 | Transcript and speakers in one pass | Add | Partly |
 | Zipformer streaming (k2-fsa, 14–66M) | Apache-2.0 | sherpa-onnx | T0 | Streaming on low-RAM and ARM machines | Add | Draft |
-| Whisper tiny → large-v3, turbo | MIT | whisper.cpp today, transcribe.cpp next | T0–T3 | 99-language fallback | In registry | Verified |
+| Whisper tiny → large-v3, turbo | MIT | transcribe.cpp | T0–T3 | 99-language fallback | In registry | Verified |
 | Cactus Whistle | Apache-2.0 | own engine | T0 | Tiny 7-language dictation | Later | Partly |
 | Parakeet Unified EN 0.6B (what Hex ships) | NVIDIA Open Model License (use policy, you indemnify NVIDIA) | transcribe.cpp | T1 | English, writes while you talk | Later, after reading the licence | Partly |
+| Nemotron Speech Streaming EN 0.6B | NVIDIA Open Model License | transcribe.cpp | T1 | English cache-aware streaming | Excluded (licence) | Verified (2026-12-29) |
+| Multitalker Parakeet Streaming 0.6B v1 | NVIDIA Open Model License (incl. embedded Sortformer v2.1) | transcribe.cpp | T1 | English multi-speaker ASR + diarization | Excluded (licence; `--diarize` not exposed in runner) | Verified (2026-12-29) |
 | Nemotron 3.5 Transcribe 30B-A4B | OpenMDW-1.1 | NeMo-Speech.cpp | T4 | 1-hour context with diarization | Later | Draft |
 
 Excluded: Canary-1B 2024 (non-commercial), non-English Moonshine (community
 licence, ends above US$1M revenue; verified), Kroko ASR (CC-BY-SA or €1M cap),
-Google MedASR (gated, healthcare terms). SenseVoice, Paraformer and Fun-ASR use
-a custom FunASR model licence: later, only after a legal read.
+Google MedASR (gated, healthcare terms), `nemotron-speech-streaming-en-0.6b`
+and `multitalker-parakeet-streaming-0.6b-v1` (NVIDIA Open Model License;
+verified 2026-12-29, provenance in `crates/melstride-models/provenance.toml`).
+SenseVoice, Paraformer and Fun-ASR use a custom FunASR model licence: later,
+only after a legal read.
 
 ## Text-to-speech
 
@@ -144,6 +201,10 @@ SynthID (closed).
 ## Starting defaults per tier
 
 Draft picks; confirm each with `melstride bench` on a machine of that tier.
+Moonshine streaming small/medium, Voxtral and the unrun Nemotron, Cohere and
+GigaAM variants are targets, not recommendations. Live streaming has run only on
+Moonshine streaming tiny, Nemotron 3.5 Q4 and Voxtral Q4 (Linux CPU, one short
+clip). Voxtral Q4 was not realtime on that CPU, which fits its GPU-tier placement.
 
 | Task | T0 | T1 | T2 | T3–T4 |
 |---|---|---|---|---|
@@ -164,12 +225,16 @@ Draft picks; confirm each with `melstride bench` on a machine of that tier.
 
 ## Main sources
 
-- transcribe.cpp supported models: https://github.com/handy-computer/transcribe.cpp
+- transcribe.cpp supported models (v0.6.0): https://github.com/handy-computer/transcribe.cpp/tree/v0.6.0
+- Registry metadata provenance: `crates/melstride-models/provenance.toml`
+- Streaming API and limits: [STREAMING.md](STREAMING.md)
 - sherpa-onnx (v2.0.4): https://github.com/k2-fsa/sherpa-onnx
 - OpenMDW-1.1 licence: https://openmdw.ai/license/1-1/
-- Moonshine streaming: https://huggingface.co/moonshine-ai/moonshine-streaming-small
-- Nemotron 3.5 ASR streaming: https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
-- Cohere Transcribe 2.0: https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+- Moonshine & Moonshine streaming: https://huggingface.co/moonshine-ai/moonshine-tiny and https://huggingface.co/moonshine-ai/moonshine-streaming-tiny
+- GigaAM v4 & Multilingual v2: https://huggingface.co/ai-sage/GigaAM-v4 and https://huggingface.co/ai-sage/GigaAM-Multilingual-v2
+- Nemotron Labs Unified ASR & Nemotron 3.5 ASR streaming: https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b and https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b
+- Cohere Transcribe 2.0 Nano & 2.0: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano and https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+- Voxtral Mini 4B Realtime 2602: https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602
 - Parakeet TDT 0.6B v3: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
 - Pocket TTS: https://huggingface.co/kyutai/pocket-tts-without-voice-cloning and https://github.com/kyutai-labs/pocket-tts
 - Kokoro: https://huggingface.co/hexgrad/Kokoro-82M

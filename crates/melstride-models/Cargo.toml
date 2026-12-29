@@ -11,7 +11,7 @@ license.workspace = true
 readme = "README.md"
 keywords = ["audio", "models", "speech-to-text", "melstride"]
 categories = ["multimedia::audio"]
-include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "manifest.toml", "src/**"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "manifest.toml", "provenance.toml", "src/**"]
 
 [dependencies]
 melstride-core = { workspace = true }

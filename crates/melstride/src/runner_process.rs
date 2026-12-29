@@ -520,6 +520,22 @@ struct CancelGuard {
     write_state: Arc<WriteState>,
 }
 
+/// Marks a follow-up stream frame write as skipped if its future is dropped
+/// before acquiring `stdin`, while letting an already-started write complete
+/// its whole frame atomically.
+struct StepWriteGuard {
+    write_state: Arc<WriteState>,
+    armed: bool,
+}
+
+impl Drop for StepWriteGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.write_state.try_skip();
+        }
+    }
+}
+
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -1211,6 +1227,309 @@ impl ProcessInner {
 
         out_rx
     }
+
+    async fn open_stream<F>(
+        self: Arc<Self>,
+        build_begin_json: F,
+    ) -> Result<RunnerStream, MelstrideError>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
+    {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let json = build_begin_json(id)
+            .map_err(|e| MelstrideError::InvalidInput(format!("failed to encode request: {e}")))?;
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel();
+        if !register_pending(
+            &self.pending,
+            &self.alive,
+            id,
+            PendingSender::Stream(frame_tx),
+        ) {
+            return Err(MelstrideError::RunnerCrashed(self.crash_message()));
+        }
+
+        let write_state = Arc::new(WriteState::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelGuard {
+            id,
+            armed: true,
+            pending: Arc::clone(&self.pending),
+            stdin: Arc::clone(&self.stdin),
+            alive: Arc::clone(&self.alive),
+            write_state: Arc::clone(&write_state),
+        };
+
+        let write_deadline = self.deadline_base;
+        let stdin = Arc::clone(&self.stdin);
+        let task_write_state = Arc::clone(&write_state);
+        let write_task = tokio::spawn(async move {
+            if task_write_state.is_skipped() {
+                return Ok(());
+            }
+            let mut stdin_guard = stdin.lock().await;
+            let Some(w) = stdin_guard.as_mut() else {
+                return Err(FrameError::UnexpectedEof);
+            };
+            if !task_write_state.try_start() {
+                return Ok(());
+            }
+            write_request_async(w, &json, None).await
+        });
+
+        let write_result = match tokio::time::timeout(write_deadline, write_task).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => Err(FrameError::Io(std::io::Error::other(format!(
+                "runner write task failed: {e}"
+            )))),
+            Err(_elapsed) => {
+                guard.armed = false;
+                if write_state.try_skip() {
+                    let was_pending = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id)
+                        .is_some();
+                    if !was_pending && !self.alive.load(Ordering::Acquire) {
+                        return match frame_rx.try_recv() {
+                            Ok(Err(crash)) => Err(crash),
+                            _ => Err(MelstrideError::RunnerCrashed(self.crash_message())),
+                        };
+                    }
+                    return Err(MelstrideError::RunnerTimeout(
+                        self.timeout_message(write_deadline),
+                    ));
+                }
+                let handle = self.spawn_stream_deadline_cleanup(id, frame_rx, write_deadline);
+                return match handle.await {
+                    Ok((_, Err(err))) => Err(err),
+                    Ok((_, Ok(_))) => Err(MelstrideError::RunnerTimeout(
+                        self.timeout_message(write_deadline),
+                    )),
+                    Err(e) => Err(MelstrideError::RunnerCrashed(format!(
+                        "runner timeout task failed: {e}"
+                    ))),
+                };
+            }
+        };
+
+        if let Err(e) = write_result {
+            guard.armed = false;
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if self.alive.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let detail = self.crash_message();
+            return Err(MelstrideError::RunnerCrashed(format!(
+                "{detail} (write: {e})"
+            )));
+        }
+
+        Ok(RunnerStream {
+            inner: self,
+            id,
+            frame_rx: Some(frame_rx),
+            guard,
+            cancelled,
+        })
+    }
+}
+
+/// Bidirectional streaming request handle over a [`RunnerProcess`].
+///
+/// Registers one request `id`, sends an initial JSON frame (e.g.
+/// `stream_begin`), allows sending bounded follow-up frames (e.g.
+/// `stream_feed` + PCM, `stream_finalize`) under the same `id`, and receives
+/// incremental `Delta` frames plus one terminal `Done` or `Err` frame.
+///
+/// Dropping a `RunnerStream` before its terminal frame sends
+/// `RunnerRequest::Cancel { id }` without leaving partial frames on `stdin`.
+pub struct RunnerStream {
+    inner: Arc<ProcessInner>,
+    id: u64,
+    frame_rx: Option<mpsc::UnboundedReceiver<Result<ProcessFrame, MelstrideError>>>,
+    guard: CancelGuard,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for RunnerStream {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        // `self.guard` drops next and sends `Cancel { id }` if still armed.
+    }
+}
+
+impl RunnerStream {
+    /// Request identifier assigned to this streaming session.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Configured base deadline for this runner process.
+    pub fn deadline_base(&self) -> Duration {
+        self.inner.deadline_base
+    }
+
+    /// Send one follow-up JSON frame (and optional trailing binary payload)
+    /// under this stream's `id`, atomically preserving whole-frame writes.
+    pub async fn send_frame<F>(
+        &mut self,
+        build_json: F,
+        binary: Option<RequestBinary>,
+    ) -> Result<(), MelstrideError>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
+    {
+        if self.frame_rx.is_none() || !self.inner.alive.load(Ordering::Acquire) {
+            return Err(MelstrideError::RunnerCrashed(self.inner.crash_message()));
+        }
+        let json = build_json(self.id)
+            .map_err(|e| MelstrideError::InvalidInput(format!("failed to encode request: {e}")))?;
+        let step_write_state = Arc::new(WriteState::new());
+        let mut step_guard = StepWriteGuard {
+            write_state: Arc::clone(&step_write_state),
+            armed: true,
+        };
+
+        let write_deadline = self.inner.deadline_base;
+        let stdin = Arc::clone(&self.inner.stdin);
+        let task_write_state = Arc::clone(&step_write_state);
+        let task_cancelled = Arc::clone(&self.cancelled);
+        let write_task = tokio::spawn(async move {
+            if task_cancelled.load(Ordering::Acquire) || task_write_state.is_skipped() {
+                return Ok(());
+            }
+            let mut stdin_guard = stdin.lock().await;
+            let Some(w) = stdin_guard.as_mut() else {
+                return Err(FrameError::UnexpectedEof);
+            };
+            if task_cancelled.load(Ordering::Acquire) || !task_write_state.try_start() {
+                return Ok(());
+            }
+            write_request_async(w, &json, binary.as_ref()).await
+        });
+
+        let write_result = match tokio::time::timeout(write_deadline, write_task).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => Err(FrameError::Io(std::io::Error::other(format!(
+                "runner write task failed: {e}"
+            )))),
+            Err(_elapsed) => {
+                step_guard.armed = false;
+                let _ = step_write_state.try_skip();
+                return match self.timeout_cleanup(write_deadline).await {
+                    Err(err) => Err(err),
+                    Ok(_) => Err(MelstrideError::RunnerTimeout(
+                        self.inner.timeout_message(write_deadline),
+                    )),
+                };
+            }
+        };
+
+        step_guard.armed = false;
+        if let Err(e) = write_result {
+            self.guard.armed = false;
+            self.cancelled.store(true, Ordering::Release);
+            self.frame_rx = None;
+            self.inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+            if self.inner.alive.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let detail = self.inner.crash_message();
+            return Err(MelstrideError::RunnerCrashed(format!(
+                "{detail} (write: {e})"
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn decode_next_frame(
+        &mut self,
+        item: Option<Result<ProcessFrame, MelstrideError>>,
+    ) -> Result<ProcessStreamEvent, MelstrideError> {
+        match item {
+            Some(Ok(ProcessFrame::Delta { payload, .. })) => Ok(ProcessStreamEvent::Delta(payload)),
+            Some(Ok(ProcessFrame::Done { payload, .. })) => {
+                self.guard.armed = false;
+                self.frame_rx = None;
+                Ok(ProcessStreamEvent::Done(payload))
+            }
+            Some(Ok(ProcessFrame::Err { error, .. })) => {
+                self.guard.armed = false;
+                self.frame_rx = None;
+                Ok(ProcessStreamEvent::Err(error))
+            }
+            Some(Err(crash)) => {
+                self.guard.armed = false;
+                self.frame_rx = None;
+                Err(crash)
+            }
+            None => {
+                self.guard.armed = false;
+                self.frame_rx = None;
+                Err(MelstrideError::RunnerCrashed(self.inner.crash_message()))
+            }
+        }
+    }
+
+    /// Non-blocking poll for the next response frame already queued for this stream.
+    pub fn try_recv(&mut self) -> Option<Result<ProcessStreamEvent, MelstrideError>> {
+        let rx = self.frame_rx.as_mut()?;
+        match rx.try_recv() {
+            Ok(frame) => Some(self.decode_next_frame(Some(frame))),
+            Err(mpsc::error::TryRecvError::Disconnected) => Some(self.decode_next_frame(None)),
+            Err(mpsc::error::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Await the next incremental or terminal response frame for this stream.
+    pub async fn recv(&mut self) -> Result<ProcessStreamEvent, MelstrideError> {
+        let item = match self.frame_rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => None,
+        };
+        self.decode_next_frame(item)
+    }
+
+    /// Cancel an active stream after a step deadline expired, waiting up to
+    /// `SHUTDOWN_GRACE` for the runner to honor cancel before killing it.
+    pub async fn timeout_cleanup(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<ProcessStreamEvent, MelstrideError> {
+        self.guard.armed = false;
+        self.cancelled.store(true, Ordering::Release);
+        let Some(frame_rx) = self.frame_rx.take() else {
+            return Err(MelstrideError::RunnerTimeout(
+                self.inner.timeout_message(deadline),
+            ));
+        };
+        let handle = self
+            .inner
+            .spawn_stream_deadline_cleanup(self.id, frame_rx, deadline);
+        match handle.await {
+            Ok((_, terminal)) => terminal,
+            Err(_) => Err(MelstrideError::RunnerCrashed(
+                "runner timeout task failed".into(),
+            )),
+        }
+    }
+
+    /// Terminate the runner after an adapter-level protocol decode failure.
+    pub async fn fail_protocol(&mut self, reason: String) {
+        self.guard.armed = false;
+        self.cancelled.store(true, Ordering::Release);
+        self.frame_rx = None;
+        self.inner.kill_runner(reason).await;
+    }
 }
 
 /// Supervised handle to one live runner subprocess speaking protocol v1.
@@ -1343,6 +1662,16 @@ impl RunnerProcess {
         F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
     {
         Arc::clone(&self.inner).request_stream(build_json, binary, step_deadline)
+    }
+
+    /// Open a bidirectional streaming request by sending its initial JSON frame
+    /// and returning a [`RunnerStream`] handle for bounded follow-up writes and
+    /// incremental response reads.
+    pub async fn open_stream<F>(&self, build_begin_json: F) -> Result<RunnerStream, MelstrideError>
+    where
+        F: FnOnce(u64) -> Result<Vec<u8>, FrameError>,
+    {
+        Arc::clone(&self.inner).open_stream(build_begin_json).await
     }
 
     /// Terminate the runner after an adapter-level protocol decode failure.
@@ -2106,5 +2435,221 @@ mod tests {
         assert_eq!(serde_json::from_slice::<RunnerResponse>(&p3).unwrap(), resp);
 
         assert!(read_frame_async(&mut cursor).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_open_stream_before_stdin_lock_never_writes_stream_begin_frame() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk =
+            serde_json::from_value(serde_json::json!({"protocol": 1, "supports_streaming": true}))
+                .unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "open-stream-wire-test".into(),
+            deadline_base: Duration::from_secs(5),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(None)),
+        });
+        let locked = inner.stdin.lock().await;
+        let mut open = Box::pin(inner.clone().open_stream(|id| {
+            serde_json::to_vec(&RunnerRequest::StreamBegin { id, language: None })
+                .map_err(FrameError::from)
+        }));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(open.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(open);
+        drop(locked);
+
+        let (kind, payload) =
+            tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stdout))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(kind, FrameKind::Json);
+        assert_eq!(
+            serde_json::from_slice::<RunnerRequest>(&payload).unwrap(),
+            RunnerRequest::Cancel { id: 1 }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "cancelled open_stream must not write StreamBegin after Cancel"
+        );
+        assert!(inner.pending.lock().unwrap().is_empty());
+        drop(inner);
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_stream_write_timeout_before_stdin_lock_keeps_runner_alive() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk =
+            serde_json::from_value(serde_json::json!({"protocol": 1, "supports_streaming": true}))
+                .unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "open-stream-timeout-test".into(),
+            deadline_base: Duration::from_millis(50),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(Some(child))),
+        });
+
+        let locked = inner.stdin.lock().await;
+        let started = Instant::now();
+        let err = inner
+            .clone()
+            .open_stream(|id| {
+                serde_json::to_vec(&RunnerRequest::StreamBegin { id, language: None })
+                    .map_err(FrameError::from)
+            })
+            .await
+            .err()
+            .expect("open_stream must time out while stdin is locked");
+        assert!(
+            matches!(err, MelstrideError::RunnerTimeout(_)),
+            "expected RunnerTimeout, got {err:?}"
+        );
+        assert!(started.elapsed() < SHUTDOWN_GRACE);
+        assert!(inner.pending.lock().unwrap().is_empty());
+
+        drop(locked);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "skipped open_stream write timeout must not write StreamBegin or Cancel"
+        );
+        assert!(inner.alive.load(Ordering::Acquire));
+        assert!(inner.dead_reason.lock().unwrap().is_none());
+
+        let mut child = inner.child.lock().unwrap().take().unwrap();
+        drop(inner);
+        child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_runner_stream_sends_cancel_and_skips_unstarted_followup_write() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyOk =
+            serde_json::from_value(serde_json::json!({"protocol": 1, "supports_streaming": true}))
+                .unwrap();
+        let inner = Arc::new(ProcessInner {
+            label: "runner-stream-followup-wire-test".into(),
+            deadline_base: Duration::from_secs(5),
+            info: ready.runner_info(child.id().unwrap()),
+            ready,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+            dead_reason: Arc::new(Mutex::new(None)),
+            stderr_tail: Arc::new(Mutex::new(StderrTail::default())),
+            child: Arc::new(Mutex::new(None)),
+        });
+
+        let mut stream = inner
+            .clone()
+            .open_stream(|id| {
+                serde_json::to_vec(&RunnerRequest::StreamBegin { id, language: None })
+                    .map_err(FrameError::from)
+            })
+            .await
+            .unwrap();
+
+        // First frame on wire is StreamBegin.
+        let (k1, p1) = tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stdout))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(k1, FrameKind::Json);
+        assert_eq!(
+            serde_json::from_slice::<RunnerRequest>(&p1).unwrap(),
+            RunnerRequest::StreamBegin {
+                id: 1,
+                language: None,
+            }
+        );
+
+        // Hold stdin lock while polling a follow-up StreamFeed, then drop both
+        // the send future and the stream: only Cancel may appear, never StreamFeed.
+        let locked = inner.stdin.lock().await;
+        {
+            let mut feed = Box::pin(stream.send_frame(
+                |id| {
+                    serde_json::to_vec(&RunnerRequest::StreamFeed { id }).map_err(FrameError::from)
+                },
+                Some(RequestBinary::Pcm(vec![0.1; 160])),
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(feed.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(feed);
+        }
+        drop(stream);
+        drop(locked);
+
+        let (k2, p2) = tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stdout))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(k2, FrameKind::Json);
+        assert_eq!(
+            serde_json::from_slice::<RunnerRequest>(&p2).unwrap(),
+            RunnerRequest::Cancel { id: 1 }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_frame_async(&mut stdout))
+                .await
+                .is_err(),
+            "dropped stream must not write StreamFeed or PCM after Cancel"
+        );
+        assert!(inner.pending.lock().unwrap().is_empty());
+        drop(inner);
+        child.kill().await.unwrap();
     }
 }

@@ -23,8 +23,13 @@ cargo build --locked --release -p melstride-runner-onnx --features onnx
 ```
 
 The CLI reads package locations, sizes and SHA-256 digests compiled into the
-engine from [backends.json](../crates/melstride/backends.json). This preview
-has no published runner packages yet. Source builds work today.
+engine from [backends.json](../crates/melstride/backends.json). The released
+Linux CLI embeds a catalog pointing at its own release's runner files, so
+`melstride backend install transcribe` downloads and verifies the runner on
+demand. The Windows and macOS archives have no managed install: they ship the
+runner beside the CLI. A source build embeds whatever its checkout's
+`backends.json` holds, so source builds use the build commands above or a local
+catalog.
 
 To override the embedded list, set `MELSTRIDE_BACKEND_CATALOG` to the absolute path
 of a trusted local JSON file. Treat this file as executable code. It authorizes
@@ -45,15 +50,17 @@ source. Run it in the directory containing that runner.
 export MELSTRIDE_BACKEND_CATALOG="$PWD/backends.json"
 python3 - <<'PY'
 from pathlib import Path
-import hashlib, json, os
+import hashlib, json, os, subprocess
 
+# "melstride X.Y.Z" -> "X.Y.Z"; the catalog must match the CLI's version.
+engine = subprocess.check_output(["melstride", "--version"], text=True).split()[1]
 runner = Path("melstride-runner-transcribe").resolve()
 package = {
     "source": str(runner),
     "bytes": runner.stat().st_size,
     "sha256": hashlib.sha256(runner.read_bytes()).hexdigest(),
 }
-catalog = {"engine": "0.1.0-alpha.1", "os": "linux", "arch": "x86_64",
+catalog = {"engine": engine, "os": "linux", "arch": "x86_64",
            "runners": {"transcribe": package}}
 Path(os.environ["MELSTRIDE_BACKEND_CATALOG"]).write_text(json.dumps(catalog))
 PY

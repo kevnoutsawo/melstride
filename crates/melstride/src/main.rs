@@ -236,7 +236,22 @@ fn mb(bytes: u64) -> String {
     }
 }
 
+/// `ls | head` closes the pipe early: that is a normal stop, not an error.
+/// Any other failure still propagates.
 fn ls() -> Res {
+    let mut out = std::io::stdout().lock();
+    match list_models(&mut out).and_then(|()| out.flush().map_err(Into::into)) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+fn list_models(out: &mut impl Write) -> Res {
     let registry = ModelRegistry::with_default_models();
     let dm = DownloadManager::with_default_dir()?;
     let hw = HardwareProfiler::detect();
@@ -244,7 +259,8 @@ fn ls() -> Res {
         (Some(p), Some(e)) => format!("{p}P+{e}E cores"),
         _ => format!("{} cores", hw.physical_cores),
     };
-    println!(
+    writeln!(
+        out,
         "hardware: {} ({cores}, {}), {} GB RAM, GPU: {} — tier {} (fingerprint {})",
         hw.cpu_model,
         hw.isa.join(" "),
@@ -260,11 +276,12 @@ fn ls() -> Res {
         },
         hw.tier(),
         hw.fingerprint(),
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "\n{:<24} {:<11} {:>9}  {:<5} {:<9} {:<28} STATUS",
         "MODEL", "CAPABILITY", "SIZE", "TIER", "FIT", "LICENCE"
-    );
+    )?;
     for m in registry.all() {
         let status = match dm.status(m) {
             DownloadStatus::Completed => "pulled".to_string(),
@@ -273,12 +290,19 @@ fn ls() -> Res {
             }
             _ => String::new(),
         };
+        let status = if registry.is_experimental(m) {
+            format!("experimental {status}").trim_end().to_string()
+        } else {
+            status
+        };
         let fit = match registry.recommend(m, &hw) {
             RecommendationTier::Recommended => "good",
+            RecommendationTier::Possible if registry.is_experimental(m) => "opt-in",
             RecommendationTier::Possible => "slow",
             RecommendationTier::CloudOnly => "too big",
         };
-        println!(
+        writeln!(
+            out,
             "{:<24} {:<11} {:>9}  {:<5} {:<9} {:<28} {status}",
             m.reference,
             serde_json::to_value(m.kind)?.as_str().unwrap_or_default(),
@@ -286,7 +310,7 @@ fn ls() -> Res {
             m.min_tier,
             fit,
             m.license,
-        );
+        )?;
     }
     Ok(())
 }

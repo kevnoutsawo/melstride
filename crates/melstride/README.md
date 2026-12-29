@@ -2,7 +2,7 @@
 
 Local-first audio inference Rust SDK, CLI, and OpenAI-compatible HTTP daemon.
 
-> **Pre-release (`0.1.0-alpha.1`):** Local Whisper and Parakeet transcription
+> **Pre-release (`0.1.0-alpha.2`):** Local Whisper and Parakeet transcription
 > is the first supported capability. APIs and crate layouts may change before
 > `0.1.0`.
 
@@ -13,7 +13,7 @@ your `Cargo.toml`:
 
 ```toml
 [dependencies]
-melstride = "0.1.0-alpha.1"
+melstride = "0.1.0-alpha.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

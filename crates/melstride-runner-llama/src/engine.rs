@@ -449,6 +449,7 @@ mod real {
             threads: effective_threads,
             languages: Vec::new(),
             can_force_language: false,
+            supports_streaming: false,
             load_ms,
             warmup_ms,
             rss_mb: read_rss_mb(),
@@ -967,6 +968,7 @@ fn init_engine(args: &Args) -> Result<(Engine, ReadyOk), String> {
             threads: args.threads,
             languages: Vec::new(),
             can_force_language: false,
+            supports_streaming: false,
             load_ms: 0.0,
             warmup_ms: 0.0,
             rss_mb: read_rss_mb(),
@@ -1191,9 +1193,12 @@ pub(super) fn run() -> ExitCode {
                             );
                         }
                     }
-                    RunnerRequest::Transcribe { id, .. } => {
+                    RunnerRequest::Transcribe { id, .. }
+                    | RunnerRequest::StreamBegin { id, .. }
+                    | RunnerRequest::StreamFeed { id }
+                    | RunnerRequest::StreamFinalize { id } => {
                         eprintln!(
-                            "runner: protocol error: transcribe request id={id} sent to llama chat runner"
+                            "runner: protocol error: transcription request id={id} sent to llama chat runner"
                         );
                         exit_code = ExitCode::from(1);
                         break;

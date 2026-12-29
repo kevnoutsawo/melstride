@@ -4,14 +4,22 @@ Melstride runs transcription in a separate **runner** process that your app
 launches and talks to over pipes. Embedding ships three things: your app
 (linked to the SDK), the runner executable, and a pulled model.
 
-Release `v0.1.0-alpha.1` provides unsigned CPU CLI and runner builds for Linux
+Release `v0.1.0-alpha.2` provides unsigned CPU CLI and runner builds for Linux
 x64, Windows x64, and macOS arm64 (Apple Silicon). The unsigned macOS Apple
-Silicon tarball (`melstride-v0.1.0-alpha.1-macos-arm64.tar.gz`) includes both
+Silicon tarball (`melstride-v0.1.0-alpha.2-macos-arm64.tar.gz`) includes both
 the CLI (`melstride`) and the transcription runner
-(`melstride-runner-transcribe`). Rust apps can depend directly on the published
-[`melstride`](https://crates.io/crates/melstride) crate (`=0.1.0-alpha.1`); the
+(`melstride-runner-transcribe`). Rust apps can depend on the
+[`melstride`](https://crates.io/crates/melstride) crate (`=0.1.0-alpha.2`); the
 C, Python, and Node.js bindings require building `melstride_ffi` separately
 from `bindings/c` in this checkout.
+
+The Linux release is the standalone `melstride` CLI plus runners it installs on
+demand; the Windows `.zip` and macOS `.tar.gz` archives each contain the CLI and
+the runner. See [RELEASE_NOTES.md](../RELEASE_NOTES.md). Alpha.2 adds
+18 experimental transcription entries ([MODELS.md](MODELS.md)) and an
+experimental Rust streaming API ([STREAMING.md](STREAMING.md)). Streaming is Rust
+only: the C, Python and Node bindings in this checkout have no streaming
+session calls.
 
 ## Pick an integration
 
@@ -27,7 +35,7 @@ from `bindings/c` in this checkout.
 
 ```toml
 [dependencies]
-melstride = "=0.1.0-alpha.1"
+melstride = "=0.1.0-alpha.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -103,14 +111,17 @@ or first run (SHA-256 verified), as the same user and environment as your app so
 both see one data directory. A missing model fails `load` with `model not
 installed. Run melstride pull <model>`. After the pull, transcription works
 offline. `melstride ls` lists models and licences (Parakeet needs CC-BY-4.0
-credit).
+credit). Prefer the established Whisper and Parakeet entries for a shipped app:
+18 other entries are experimental and explicit opt-in, and only 6 of them were
+tried (Linux CPU, one short clip); see [MODELS.md](MODELS.md).
 
 ## Windows and signing
 
 Target machines need the Microsoft Visual C++ Redistributable (x64); without
 it the runner and `melstride_ffi.dll` may fail to start. Release
-`v0.1.0-alpha.1` binaries — including the macOS Apple Silicon tarball — are
-unsigned, and SHA-256 detects damage, not authorship. Authenticode-sign your
+`v0.1.0-alpha.2` binaries — including the macOS Apple Silicon tarball — are
+unsigned on every platform. SHA-256
+detects damage, not authorship. Authenticode-sign your
 Windows app, DLL and runner to avoid SmartScreen warnings. On macOS, sign every
 Mach-O inside-out with your Developer ID, enable the hardened runtime, notarize
 and staple. Re-test after signing. The runner runs with your users' rights, so

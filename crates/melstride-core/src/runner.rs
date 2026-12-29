@@ -20,6 +20,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum payload bytes per PCM frame (512 MiB — an hour of 16 kHz f32 PCM is ~230 MB).
 pub const MAX_FRAME_LEN: usize = 512 * 1024 * 1024;
 
+/// Maximum payload bytes per streaming `stream_feed` PCM frame (256 KiB = 65,536 samples ≈ 4.1 s at 16 kHz).
+pub const MAX_STREAM_PCM_FRAME_LEN: usize = 256 * 1024;
+
+/// Maximum `f32` samples per streaming `stream_feed` PCM frame.
+pub const MAX_STREAM_PCM_SAMPLES: usize = MAX_STREAM_PCM_FRAME_LEN / 4;
+
 /// Maximum payload bytes per JSON frame (1 MiB) so corrupt headers cannot trigger huge allocations.
 pub const MAX_JSON_FRAME_LEN: usize = 1024 * 1024;
 
@@ -340,6 +346,11 @@ pub struct ReadyOk {
     pub languages: Vec<String>,
     #[serde(default)]
     pub can_force_language: bool,
+    /// Whether the loaded model supports native streaming transcription
+    /// (`stream_begin` / `stream_feed` / `stream_finalize`). Old runners omit
+    /// this field, which defaults to `false`.
+    #[serde(default)]
+    pub supports_streaming: bool,
     #[serde(default)]
     pub load_ms: f64,
     #[serde(default)]
@@ -428,6 +439,18 @@ pub enum RunnerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
     },
+    /// Open a native streaming transcription session on a streaming-capable runner.
+    StreamBegin {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
+    /// Feed a bounded chunk of 16 kHz mono f32 PCM into an open streaming session.
+    /// Followed immediately by one [`FrameKind::Pcm`] frame of at most
+    /// [`MAX_STREAM_PCM_FRAME_LEN`] bytes.
+    StreamFeed { id: u64 },
+    /// Signal end of audio for an open streaming session and emit the final transcript.
+    StreamFinalize { id: u64 },
     /// Generate a streamed chat reply from `messages`.
     Chat {
         id: u64,
@@ -709,6 +732,207 @@ impl<'de> Deserialize<'de> for ChatRunnerResponse {
     }
 }
 
+/// Incremental update payload emitted once per processed `stream_feed` chunk
+/// (`ok: true, done: false, event: "update"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscribeStreamUpdate {
+    /// Monotonic snapshot revision counter from `transcribe.cpp`.
+    #[serde(default)]
+    pub revision: i32,
+    /// Whether any observable snapshot property changed on this `stream_feed`.
+    #[serde(default)]
+    pub result_changed: bool,
+    /// Whether `committed` grew on this `stream_feed`.
+    #[serde(default)]
+    pub committed_changed: bool,
+    /// Whether `tentative` changed on this `stream_feed`.
+    #[serde(default)]
+    pub tentative_changed: bool,
+    /// Authoritative raw current hypothesis (`StreamText::full`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// Append-only UI-stable display prefix (`StreamText::committed`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub committed: String,
+    /// Volatile suffix after `committed` (`StreamText::tentative`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tentative: String,
+    /// Total audio received since `stream_begin` (ms).
+    #[serde(default)]
+    pub input_received_ms: i64,
+    /// Family-reported audio progress hint (ms).
+    #[serde(default)]
+    pub audio_committed_ms: i64,
+    /// Audio still buffered inside the streaming state (ms).
+    #[serde(default)]
+    pub buffered_ms: i64,
+}
+
+impl TranscribeStreamUpdate {
+    /// Flicker-free display text (`committed + tentative`, falling back to raw
+    /// `text` when both are empty).
+    pub fn display_text(&self) -> String {
+        if !self.committed.is_empty() || !self.tentative.is_empty() {
+            format!("{}{}", self.committed, self.tentative)
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// Non-terminal streaming transcription event payload (`ok: true, done: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TranscribeStreamDelta {
+    /// Native stream opened on the runner; ready to consume `stream_feed`.
+    Started,
+    /// One `stream_feed` chunk completed on the runner.
+    Update(TranscribeStreamUpdate),
+}
+
+/// Frame sent from `melstride-runner-transcribe` back to `melstride` for a
+/// native streaming transcription session (`stream_begin` / `stream_feed` /
+/// `stream_finalize`).
+///
+/// One [`TranscribeStreamResponse::Started`] (`ok: true, done: false`),
+/// zero or more [`TranscribeStreamResponse::Update`] (`ok: true, done: false`,
+/// one per processed `stream_feed` chunk), followed by exactly one terminal
+/// [`TranscribeStreamResponse::Done`] (`ok: true, done: true`) or
+/// [`TranscribeStreamResponse::Err`] (`ok: false`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscribeStreamResponse {
+    Started {
+        id: u64,
+    },
+    Update {
+        id: u64,
+        update: TranscribeStreamUpdate,
+    },
+    Done {
+        id: u64,
+        output: TranscribeOk,
+    },
+    Err {
+        id: u64,
+        error: RunnerError,
+    },
+}
+
+impl TranscribeStreamResponse {
+    pub fn id(&self) -> u64 {
+        match self {
+            TranscribeStreamResponse::Started { id }
+            | TranscribeStreamResponse::Update { id, .. }
+            | TranscribeStreamResponse::Done { id, .. }
+            | TranscribeStreamResponse::Err { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StreamStartedWire {
+    id: u64,
+    ok: bool,
+    done: bool,
+    event: &'static str,
+}
+
+#[derive(Serialize)]
+struct StreamUpdateWire<'a> {
+    id: u64,
+    ok: bool,
+    done: bool,
+    event: &'static str,
+    #[serde(flatten)]
+    update: &'a TranscribeStreamUpdate,
+}
+
+#[derive(Serialize)]
+struct StreamDoneWire<'a> {
+    id: u64,
+    ok: bool,
+    done: bool,
+    #[serde(flatten)]
+    output: &'a TranscribeOk,
+}
+
+impl Serialize for TranscribeStreamResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            TranscribeStreamResponse::Started { id } => StreamStartedWire {
+                id: *id,
+                ok: true,
+                done: false,
+                event: "started",
+            }
+            .serialize(serializer),
+            TranscribeStreamResponse::Update { id, update } => StreamUpdateWire {
+                id: *id,
+                ok: true,
+                done: false,
+                event: "update",
+                update,
+            }
+            .serialize(serializer),
+            TranscribeStreamResponse::Done { id, output } => StreamDoneWire {
+                id: *id,
+                ok: true,
+                done: true,
+                output,
+            }
+            .serialize(serializer),
+            TranscribeStreamResponse::Err { id, error } => ResponseErrWire {
+                id: *id,
+                ok: false,
+                error,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TranscribeStreamResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let id = value
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("id"))?;
+        let ok = value
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| serde::de::Error::missing_field("ok"))?;
+        if ok {
+            let done = value
+                .get("done")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if done {
+                let output: TranscribeOk =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(TranscribeStreamResponse::Done { id, output })
+            } else {
+                let delta: TranscribeStreamDelta =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                match delta {
+                    TranscribeStreamDelta::Started => Ok(TranscribeStreamResponse::Started { id }),
+                    TranscribeStreamDelta::Update(update) => {
+                        Ok(TranscribeStreamResponse::Update { id, update })
+                    }
+                }
+            }
+        } else {
+            let err_val = value
+                .get("error")
+                .cloned()
+                .ok_or_else(|| serde::de::Error::missing_field("error"))?;
+            let error: RunnerError =
+                serde_json::from_value(err_val).map_err(serde::de::Error::custom)?;
+            Ok(TranscribeStreamResponse::Err { id, error })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,6 +977,7 @@ mod tests {
             threads: 8,
             languages: vec!["en".into(), "fr".into()],
             can_force_language: false,
+            supports_streaming: false,
             load_ms: 912.4,
             warmup_ms: 140.2,
             rss_mb: 820,
@@ -1039,6 +1264,156 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ChatRunnerResponse>(err_val).unwrap(),
             chat_err
+        );
+    }
+
+    #[test]
+    fn streaming_asr_messages_roundtrip_and_legacy_ready_defaults_false() {
+        // Legacy runners omit `supports_streaming`; it must default to false.
+        let legacy: ReadyMessage = serde_json::from_str(
+            r#"{"ready":true,"protocol":1,"variant":"whisper-tiny","backend":"cpu","device":"cpu","threads":4,"languages":["en"],"can_force_language":true}"#,
+        )
+        .unwrap();
+        match legacy {
+            ReadyMessage::Ok(ok) => {
+                assert_eq!(ok.protocol, PROTOCOL_VERSION);
+                assert!(!ok.supports_streaming);
+                assert!(ok.can_force_language);
+            }
+            other => panic!("expected ReadyMessage::Ok, got {other:?}"),
+        }
+
+        let begin = RunnerRequest::StreamBegin {
+            id: 21,
+            language: Some("en".into()),
+        };
+        let begin_val = serde_json::to_value(&begin).unwrap();
+        assert_eq!(
+            begin_val,
+            serde_json::json!({"op": "stream_begin", "id": 21, "language": "en"})
+        );
+        assert_eq!(
+            serde_json::from_value::<RunnerRequest>(begin_val).unwrap(),
+            begin
+        );
+
+        let begin_default = RunnerRequest::StreamBegin {
+            id: 22,
+            language: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&begin_default).unwrap(),
+            serde_json::json!({"op": "stream_begin", "id": 22})
+        );
+
+        let feed = RunnerRequest::StreamFeed { id: 21 };
+        let feed_val = serde_json::to_value(&feed).unwrap();
+        assert_eq!(feed_val, serde_json::json!({"op": "stream_feed", "id": 21}));
+        assert_eq!(
+            serde_json::from_value::<RunnerRequest>(feed_val).unwrap(),
+            feed
+        );
+
+        let fin = RunnerRequest::StreamFinalize { id: 21 };
+        let fin_val = serde_json::to_value(&fin).unwrap();
+        assert_eq!(
+            fin_val,
+            serde_json::json!({"op": "stream_finalize", "id": 21})
+        );
+        assert_eq!(
+            serde_json::from_value::<RunnerRequest>(fin_val).unwrap(),
+            fin
+        );
+
+        let started = TranscribeStreamResponse::Started { id: 21 };
+        let started_val = serde_json::to_value(&started).unwrap();
+        assert_eq!(
+            started_val,
+            serde_json::json!({"id": 21, "ok": true, "done": false, "event": "started"})
+        );
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamResponse>(started_val.clone()).unwrap(),
+            started
+        );
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamDelta>(started_val).unwrap(),
+            TranscribeStreamDelta::Started
+        );
+
+        let update = TranscribeStreamUpdate {
+            revision: 3,
+            result_changed: true,
+            committed_changed: true,
+            tentative_changed: true,
+            text: "hello world".into(),
+            committed: "hello".into(),
+            tentative: " world".into(),
+            input_received_ms: 960,
+            audio_committed_ms: 480,
+            buffered_ms: 160,
+        };
+        assert_eq!(update.display_text(), "hello world");
+        let full_only = TranscribeStreamUpdate {
+            text: "fallback".into(),
+            ..Default::default()
+        };
+        assert_eq!(full_only.display_text(), "fallback");
+
+        let upd_resp = TranscribeStreamResponse::Update {
+            id: 21,
+            update: update.clone(),
+        };
+        let upd_val = serde_json::to_value(&upd_resp).unwrap();
+        assert_eq!(upd_val["id"], 21);
+        assert_eq!(upd_val["ok"], true);
+        assert_eq!(upd_val["done"], false);
+        assert_eq!(upd_val["event"], "update");
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamResponse>(upd_val.clone()).unwrap(),
+            upd_resp
+        );
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamDelta>(upd_val).unwrap(),
+            TranscribeStreamDelta::Update(update)
+        );
+
+        let done_resp = TranscribeStreamResponse::Done {
+            id: 21,
+            output: TranscribeOk {
+                text: "hello world.".into(),
+                language: "en".into(),
+                duration_s: 1.2,
+                segments: vec![TranscriptionSegment {
+                    start: 0.0,
+                    end: 1.2,
+                    text: "hello world.".into(),
+                }],
+                timings: RunnerTimings {
+                    mel_ms: 1.5,
+                    encode_ms: 20.0,
+                    decode_ms: 5.0,
+                    run_ms: Some(28.0),
+                },
+            },
+        };
+        let done_val = serde_json::to_value(&done_resp).unwrap();
+        assert_eq!(done_val["done"], true);
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamResponse>(done_val).unwrap(),
+            done_resp
+        );
+
+        let err_resp = TranscribeStreamResponse::Err {
+            id: 21,
+            error: RunnerError {
+                kind: RunnerErrorKind::Cancelled,
+                message: "cancelled".into(),
+            },
+        };
+        let err_val = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TranscribeStreamResponse>(err_val).unwrap(),
+            err_resp
         );
     }
 }

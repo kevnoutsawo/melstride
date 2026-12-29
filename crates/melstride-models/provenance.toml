@@ -1,0 +1,492 @@
+# Metadata provenance for the transcribe.cpp v0.6.0 GGUF registry expansion.
+#
+# All values were collected on 2026-12-29 via public HTTPS GET requests to:
+#   1. Hugging Face Hub API (`https://huggingface.co/api/models/<repo>?blobs=true`)
+#   2. `handy-computer/transcribe.cpp` tag `v0.6.0` documentation (`docs/models/*`,
+#      `docs/porting/families/*`, `docs/input-limits.md`)
+#   3. Primary model cards and LICENSE files on Hugging Face
+#
+# No model weight files were downloaded. Unit tests in
+# `crates/melstride-models/src/registry.rs` cross-check every `[[entry]]` against
+# `manifest.toml` and verify that no `[[excluded]]` candidate appears in the
+# compiled registry.
+
+schema = 1
+verified_date = "2026-12-29"
+transcribe_cpp_tag = "v0.6.0"
+transcribe_cpp_commit = "fcdf11ce393741db1bf7a84c9d3b6d74c6684866"
+
+# ── Included models (18 entries across 6 families) ───────────────────────────
+
+[[entry]]
+id = "moonshine-tiny"
+reference = "moonshine:tiny"
+family = "moonshine"
+gguf_arch = "moonshine"
+gguf_repo = "handy-computer/moonshine-tiny-gguf"
+gguf_commit = "c71a93b8f1cb2b7f7336f31bb54bc96960c16f41"
+gguf_file = "moonshine-tiny-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/moonshine-tiny-gguf?blobs=true"
+upstream_repo = "moonshine-ai/moonshine-tiny"
+upstream_commit = "390624ed33d594443aa4aa221f5b9f283b545b5a"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/moonshine-tiny.md"
+size_bytes = 35466912
+sha256 = "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1"
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-tiny-gguf/blob/c71a93b8f1cb2b7f7336f31bb54bc96960c16f41/LICENSE"
+gated = false
+languages = ["en"]
+one_shot_compatible = true
+one_shot_notes = "Offline single-utterance decode; accepts empty language hint (RunOptions::default()) and 'en'; decoder output capped at ~48 s speech (TRANSCRIBE_ERR_OUTPUT_TRUNCATED)."
+
+[[entry]]
+id = "moonshine-base"
+reference = "moonshine:base"
+family = "moonshine"
+gguf_arch = "moonshine"
+gguf_repo = "handy-computer/moonshine-base-gguf"
+gguf_commit = "124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97"
+gguf_file = "moonshine-base-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/moonshine-base-gguf?blobs=true"
+upstream_repo = "moonshine-ai/moonshine-base"
+upstream_commit = "7a73d8d55ac0ba2ef3ae761593f6784b51f96dcf"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/moonshine-base.md"
+size_bytes = 77476480
+sha256 = "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8"
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-base-gguf/blob/124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97/LICENSE"
+gated = false
+languages = ["en"]
+one_shot_compatible = true
+one_shot_notes = "Offline single-utterance decode; accepts empty language hint and 'en'; decoder output capped at ~48 s speech."
+
+[[entry]]
+id = "moonshine-streaming-tiny"
+reference = "moonshine-streaming:tiny"
+family = "moonshine-streaming"
+gguf_arch = "moonshine_streaming"
+gguf_repo = "handy-computer/moonshine-streaming-tiny-gguf"
+gguf_commit = "4125c28c22a76494162094ab3566387cd92fb2f5"
+gguf_file = "moonshine-streaming-tiny-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/moonshine-streaming-tiny-gguf?blobs=true"
+upstream_repo = "moonshine-ai/moonshine-streaming-tiny"
+upstream_commit = "f8e9dfd8c562c257c151a907b7b7f2fe8ff8511a"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/moonshine-streaming-tiny.md"
+size_bytes = 50462816
+sha256 = "930e4622ad3a24158b91406c30c977fa6a26b34cb32d6ac3e57cfb23383a869e"
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-tiny-gguf/blob/4125c28c22a76494162094ab3566387cd92fb2f5/LICENSE"
+gated = false
+languages = ["en"]
+one_shot_compatible = true
+one_shot_notes = "Supports one-shot transcribe_run (4.52% LibriSpeech WER, parity with streaming) and real-time streaming; 81.9 s hard audio cap (max_audio_ms = 81920)."
+
+[[entry]]
+id = "moonshine-streaming-small"
+reference = "moonshine-streaming:small"
+family = "moonshine-streaming"
+gguf_arch = "moonshine_streaming"
+gguf_repo = "handy-computer/moonshine-streaming-small-gguf"
+gguf_commit = "e53f28b0cb90308390c852068b950a1aadd238b0"
+gguf_file = "moonshine-streaming-small-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/moonshine-streaming-small-gguf?blobs=true"
+upstream_repo = "moonshine-ai/moonshine-streaming-small"
+upstream_commit = "2c036506f23a09c18df5a50057599ba6d9280999"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/moonshine-streaming-small.md"
+size_bytes = 198506848
+sha256 = "d03670f69629b649085d0f44a63d97668b4119117cc9611a4e4ad94341713dfc"
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-small-gguf/blob/e53f28b0cb90308390c852068b950a1aadd238b0/LICENSE"
+gated = false
+languages = ["en"]
+one_shot_compatible = true
+one_shot_notes = "Supports one-shot transcribe_run (2.54% LibriSpeech WER) and real-time streaming; 81.9 s hard audio cap."
+
+[[entry]]
+id = "moonshine-streaming-medium"
+reference = "moonshine-streaming:medium"
+family = "moonshine-streaming"
+gguf_arch = "moonshine_streaming"
+gguf_repo = "handy-computer/moonshine-streaming-medium-gguf"
+gguf_commit = "56302cde2ae162d1357a833d91775bcd06e91e1b"
+gguf_file = "moonshine-streaming-medium-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/moonshine-streaming-medium-gguf?blobs=true"
+upstream_repo = "moonshine-ai/moonshine-streaming-medium"
+upstream_commit = "57b843633a8c183cadf6699ffa761377a933a866"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/moonshine-streaming-medium.md"
+size_bytes = 295793568
+sha256 = "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/blob/56302cde2ae162d1357a833d91775bcd06e91e1b/LICENSE"
+gated = false
+languages = ["en"]
+one_shot_compatible = true
+one_shot_notes = "Supports one-shot transcribe_run (2.16% LibriSpeech WER) and real-time streaming; 81.9 s hard audio cap."
+
+[[entry]]
+id = "gigaam-v4-e2e-rnnt-q4"
+reference = "gigaam:v4-q4"
+family = "gigaam"
+gguf_arch = "gigaam"
+gguf_repo = "handy-computer/gigaam-v4-e2e-rnnt-gguf"
+gguf_commit = "442d9ac7b0e71f6db48ad8021600a51bf48509c8"
+gguf_file = "gigaam-v4-e2e-rnnt-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/gigaam-v4-e2e-rnnt-gguf?blobs=true"
+upstream_repo = "ai-sage/GigaAM-v4"
+upstream_commit = "180301a192bb45bc2b2ca122e0d4aab24ffe7a96"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/gigaam-v4-e2e-rnnt.md"
+size_bytes = 143673344
+sha256 = "69720d3f4f3b9e92babc29afb4c556569095b31c4581a696804dd236d4d26fbc"
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-v4/blob/180301a192bb45bc2b2ca122e0d4aab24ffe7a96/LICENSE"
+gated = false
+languages = ["ru", "en"]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot Zapformer RNN-T; accepts empty language hint, 'ru', or 'en'; unbounded audio length via 25 s overlapping windows (max_audio_ms = 0)."
+
+[[entry]]
+id = "gigaam-v4-e2e-rnnt"
+reference = "gigaam:v4"
+family = "gigaam"
+gguf_arch = "gigaam"
+gguf_repo = "handy-computer/gigaam-v4-e2e-rnnt-gguf"
+gguf_commit = "442d9ac7b0e71f6db48ad8021600a51bf48509c8"
+gguf_file = "gigaam-v4-e2e-rnnt-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/gigaam-v4-e2e-rnnt-gguf?blobs=true"
+upstream_repo = "ai-sage/GigaAM-v4"
+upstream_commit = "180301a192bb45bc2b2ca122e0d4aab24ffe7a96"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/gigaam-v4-e2e-rnnt.md"
+size_bytes = 255076352
+sha256 = "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29"
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-v4/blob/180301a192bb45bc2b2ca122e0d4aab24ffe7a96/LICENSE"
+gated = false
+languages = ["ru", "en"]
+one_shot_compatible = true
+one_shot_notes = "Recommended GigaAM v4 quant (2.05% LibriSpeech WER, 4.36% FLEURS ru); offline one-shot, unbounded length via 25 s overlapping windows."
+
+[[entry]]
+id = "gigaam-multilingual-v2-e2e-rnnt"
+reference = "gigaam:multilingual-v2"
+family = "gigaam"
+gguf_arch = "gigaam"
+gguf_repo = "handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf"
+gguf_commit = "900498822f139362454a97a487a9e9778ca57b01"
+gguf_file = "gigaam-multilingual-v2-e2e-rnnt-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf?blobs=true"
+upstream_repo = "ai-sage/GigaAM-Multilingual-v2"
+upstream_commit = "c9d7aee4afe99fcc50064ac3ebab35d7db6fbc36"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/gigaam-multilingual-v2-e2e-rnnt.md"
+size_bytes = 827548800
+sha256 = "7918692c4479aef98a73df426df7d0487919676880f5ce667d8c484413cfaf03"
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2/blob/c9d7aee4afe99fcc50064ac3ebab35d7db6fbc36/LICENSE"
+gated = false
+languages = [
+    "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka",
+    "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt",
+    "tt",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot Zapformer RNN-T; accepts no language hint (default embedding) or any of the 21 ISO 639-1 codes; unbounded length via 25 s windows."
+
+[[entry]]
+id = "cohere-transcribe-2.0-nano-q4"
+reference = "cohere:2.0-nano-q4"
+family = "cohere-transcribe-2"
+gguf_arch = "cohere_v2"
+gguf_repo = "handy-computer/cohere-transcribe-2.0-nano-gguf"
+gguf_commit = "e964315c3683c5c767418452ccce0819f455ac11"
+gguf_file = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/cohere-transcribe-2.0-nano-gguf?blobs=true"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0-nano"
+upstream_commit = "d99838e261282b5198596c33d7a106ca66230ff0"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/cohere-transcribe-2.0-nano.md"
+size_bytes = 334728224
+sha256 = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+gated = false
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot with internal 35 s energy chunking (max_audio_ms = 0), 10 ms word timestamps, and auto (<|unklang|>) or explicit 2-letter language prompt; minimum audio 20 ms."
+
+[[entry]]
+id = "cohere-transcribe-2.0-nano"
+reference = "cohere:2.0-nano"
+family = "cohere-transcribe-2"
+gguf_arch = "cohere_v2"
+gguf_repo = "handy-computer/cohere-transcribe-2.0-nano-gguf"
+gguf_commit = "e964315c3683c5c767418452ccce0819f455ac11"
+gguf_file = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/cohere-transcribe-2.0-nano-gguf?blobs=true"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0-nano"
+upstream_commit = "d99838e261282b5198596c33d7a106ca66230ff0"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/cohere-transcribe-2.0-nano.md"
+size_bytes = 527797280
+sha256 = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+gated = false
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+one_shot_compatible = true
+one_shot_notes = "Recommended Cohere 2 Nano quant (1.59% LibriSpeech WER, better word-boundary fidelity than Q4_K_M); offline one-shot, unbounded length."
+
+[[entry]]
+id = "cohere-transcribe-2.0-q4"
+reference = "cohere:2.0-q4"
+family = "cohere-transcribe-2"
+gguf_arch = "cohere_v2"
+gguf_repo = "handy-computer/cohere-transcribe-2.0-gguf"
+gguf_commit = "c5ee570b152bafdede71a08da15a10526d889209"
+gguf_file = "cohere-transcribe-2.0-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/cohere-transcribe-2.0-gguf?blobs=true"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0"
+upstream_commit = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/cohere-transcribe-2.0.md"
+size_bytes = 1404711296
+sha256 = "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+gated = false
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot 2.1B model (1.38% LibriSpeech WER) with internal 35 s energy chunking and 10 ms word timestamps."
+
+[[entry]]
+id = "cohere-transcribe-2.0"
+reference = "cohere:2.0"
+family = "cohere-transcribe-2"
+gguf_arch = "cohere_v2"
+gguf_repo = "handy-computer/cohere-transcribe-2.0-gguf"
+gguf_commit = "c5ee570b152bafdede71a08da15a10526d889209"
+gguf_file = "cohere-transcribe-2.0-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/cohere-transcribe-2.0-gguf?blobs=true"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0"
+upstream_commit = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/cohere-transcribe-2.0.md"
+size_bytes = 2352361856
+sha256 = "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+gated = false
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+one_shot_compatible = true
+one_shot_notes = "Highest-accuracy Cohere 2B Q8_0 (1.37% LibriSpeech WER); offline one-shot, unbounded length."
+
+[[entry]]
+id = "nemotron-labs-unified-asr-0.6b-q4"
+reference = "nemotron:unified-0.6b-q4"
+family = "nemotron-asr"
+gguf_arch = "parakeet"
+gguf_repo = "handy-computer/nemotron-labs-unified-asr-0.6b-gguf"
+gguf_commit = "b4e9896606dea32ab54d35ad8751e54864fb1af2"
+gguf_file = "nemotron-labs-unified-asr-0.6b-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/nemotron-labs-unified-asr-0.6b-gguf?blobs=true"
+upstream_repo = "nvidia/nemotron-labs-unified-asr-0.6b"
+upstream_commit = "023ce907267a09a308a5cb69239447cb3d0c1597"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/nemotron-labs-unified-asr-0.6b.md"
+size_bytes = 485229440
+sha256 = "60135c7fea8cfcce6df60da3edfc2de7cd372238b6dc32f8308d1e1b78eb3e21"
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b/blob/023ce907267a09a308a5cb69239447cb3d0c1597/LICENSE.md"
+gated = false
+languages = [
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+    "sl", "es", "sv", "ru", "uk",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot and buffered streaming; empty hint / auto selects language-agnostic prompt; accepts all 25 2-letter ISO 639-1 codes natively; unbounded length (max_audio_ms = 0)."
+
+[[entry]]
+id = "nemotron-labs-unified-asr-0.6b"
+reference = "nemotron:unified-0.6b"
+family = "nemotron-asr"
+gguf_arch = "parakeet"
+gguf_repo = "handy-computer/nemotron-labs-unified-asr-0.6b-gguf"
+gguf_commit = "b4e9896606dea32ab54d35ad8751e54864fb1af2"
+gguf_file = "nemotron-labs-unified-asr-0.6b-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/nemotron-labs-unified-asr-0.6b-gguf?blobs=true"
+upstream_repo = "nvidia/nemotron-labs-unified-asr-0.6b"
+upstream_commit = "023ce907267a09a308a5cb69239447cb3d0c1597"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/nemotron-labs-unified-asr-0.6b.md"
+size_bytes = 740361088
+sha256 = "53af479a0b724cf53a4c60931bac1808f5cee6d3c0fe52bbd29a310ad8fd662c"
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b/blob/023ce907267a09a308a5cb69239447cb3d0c1597/LICENSE.md"
+gated = false
+languages = [
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+    "sl", "es", "sv", "ru", "uk",
+]
+one_shot_compatible = true
+one_shot_notes = "Recommended Nemotron ASR default (1.69% LibriSpeech WER, 12.12% FLEURS 25-lang mean); offline one-shot + buffered streaming, native 2-letter ISO codes and auto prompt."
+
+[[entry]]
+id = "nemotron-3.5-asr-streaming-0.6b-q4"
+reference = "nemotron:3.5-0.6b-q4"
+family = "nemotron-asr"
+gguf_arch = "parakeet"
+gguf_repo = "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf"
+gguf_commit = "53ce288f69326b415aeef030cfcb02a08a8096dd"
+gguf_file = "nemotron-3.5-asr-streaming-0.6b-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf?blobs=true"
+upstream_repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+upstream_commit = "ea30d66debe3740a08b573244286791d423d6b3e"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/nemotron-3.5-asr-streaming-0.6b.md"
+size_bytes = 495831520
+sha256 = "41c99fa5fb6f3d35f68e79adc3e755eca2232a8d921178bd647b71194792b8fd"
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/blob/53ce288f69326b415aeef030cfcb02a08a8096dd/LICENSE"
+gated = false
+languages = [
+    "en", "es", "fr", "it", "pt", "nl", "de", "tr", "ru", "ar",
+    "hi", "ja", "ko", "vi", "uk", "pl", "sv", "cs", "nb", "da",
+    "bg", "fi", "hr", "sk", "zh", "hu", "ro", "et",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot (att_context_size=[56,13]) and cache-aware streaming; empty hint resolves to prompt.auto_id and strips <lang-XX> tags by default; unbounded length (max_audio_ms = 0)."
+
+[[entry]]
+id = "nemotron-3.5-asr-streaming-0.6b"
+reference = "nemotron:3.5-0.6b"
+family = "nemotron-asr"
+gguf_arch = "parakeet"
+gguf_repo = "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf"
+gguf_commit = "53ce288f69326b415aeef030cfcb02a08a8096dd"
+gguf_file = "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf?blobs=true"
+upstream_repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+upstream_commit = "ea30d66debe3740a08b573244286791d423d6b3e"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/nemotron-3.5-asr-streaming-0.6b.md"
+size_bytes = 751094240
+sha256 = "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c"
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/blob/53ce288f69326b415aeef030cfcb02a08a8096dd/LICENSE"
+gated = false
+languages = [
+    "en", "es", "fr", "it", "pt", "nl", "de", "tr", "ru", "ar",
+    "hi", "ja", "ko", "vi", "uk", "pl", "sv", "cs", "nb", "da",
+    "bg", "fi", "hr", "sk", "zh", "hu", "ro", "et",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot (3.05% LibriSpeech WER, 7.90% FLEURS en) and cache-aware streaming; 28 ISO 639-1 languages (32 BCP-47 locales); empty hint uses prompt.auto_id."
+
+[[entry]]
+id = "voxtral-mini-4b-realtime-q4"
+reference = "voxtral-realtime:4b-q4"
+family = "voxtral-realtime"
+gguf_arch = "voxtral_realtime"
+gguf_repo = "handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf"
+gguf_commit = "7fd3d424fc558edca2c53808578b0541ef52a81a"
+gguf_file = "Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf?blobs=true"
+upstream_repo = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+upstream_commit = "8160ae27f7475eb76809dc4ac296817a05fc60e8"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/voxtral-realtime.md"
+size_bytes = 2830493984
+sha256 = "39dc1f65539373a406edea7490505822d77c12edff521744678717eef4da4723"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/blob/7fd3d424fc558edca2c53808578b0541ef52a81a/LICENSE"
+gated = false
+languages = [
+    "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl",
+    "ar", "hi", "ko",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot (delay 30 / 2.4 s, 1-gram speculative decoding, WER-neutral 2.08% LibriSpeech) and streaming; auto-detect only (language hints accepted and ignored); ~2.9 h absolute cap."
+
+[[entry]]
+id = "voxtral-mini-4b-realtime"
+reference = "voxtral-realtime:4b"
+family = "voxtral-realtime"
+gguf_arch = "voxtral_realtime"
+gguf_repo = "handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf"
+gguf_commit = "7fd3d424fc558edca2c53808578b0541ef52a81a"
+gguf_file = "Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf"
+hf_api_url = "https://huggingface.co/api/models/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf?blobs=true"
+upstream_repo = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+upstream_commit = "8160ae27f7475eb76809dc4ac296817a05fc60e8"
+transcribe_doc_url = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.6.0/docs/models/voxtral-realtime.md"
+size_bytes = 4731791648
+sha256 = "6fb22249463c1e7a600d920ad732e2dd0a231510e9db59fb8061d3d1d48d0c67"
+license = "Apache-2.0"
+license_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/blob/7fd3d424fc558edca2c53808578b0541ef52a81a/LICENSE"
+gated = false
+languages = [
+    "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl",
+    "ar", "hi", "ko",
+]
+one_shot_compatible = true
+one_shot_notes = "Offline one-shot (2.07% LibriSpeech WER) and streaming; auto-detect only; GPU-preferred (T3, 6 GB VRAM)."
+
+# ── Excluded candidates (documented primary evidence) ────────────────────────
+
+[[excluded]]
+id = "multitalker-parakeet-streaming-0.6b-v1"
+family = "multitalker-parakeet"
+repo = "handy-computer/multitalker-parakeet-streaming-0.6b-v1-gguf"
+commit = "d9ed2931bc10058f79809bd88139a27c2ef09a53"
+upstream_repo = "nvidia/multitalker-parakeet-streaming-0.6b-v1"
+upstream_commit = "8749fc71fd6e2d88ef230159bbf2aea69b524ee1"
+license = "NVIDIA Open Model License"
+license_url = "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/"
+reason = "Excluded by repo license policy: sole official variant in the Multitalker Parakeet family (plus its embedded nvidia/diar_streaming_sortformer_4spk-v2.1 diarizer @ cd03eee90fbec18297ac31b8c21546e596b7f71c) is governed by the NVIDIA Open Model License (acceptable-use and indemnification clauses; deferred in docs/MODELS.md). Additionally, melstride-runner-transcribe does not expose --diarize for multitalker speaker attribution."
+
+[[excluded]]
+id = "nemotron-speech-streaming-en-0.6b"
+family = "nemotron-asr"
+repo = "handy-computer/nemotron-speech-streaming-en-0.6b-gguf"
+commit = "7df420cc3fb915a3b334560dac712af44fc41ef5"
+upstream_repo = "nvidia/nemotron-speech-streaming-en-0.6b"
+upstream_commit = "ebe59e5a817142986528bbbee5dba8db7b38ed50"
+license = "NVIDIA Open Model License"
+license_url = "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/"
+reason = "Excluded by repo license policy: governed by the NVIDIA Open Model License rather than OpenMDW-1.1 (which governs nemotron-labs-unified-asr-0.6b and nemotron-3.5-asr-streaming-0.6b)."
+
+[[excluded]]
+id = "moonshine-tiny-ja"
+family = "moonshine"
+repo = "handy-computer/moonshine-tiny-ja-gguf"
+commit = "9bddc8011cdade1b88bfdb73921d061972ea578c"
+upstream_repo = "moonshine-ai/moonshine-tiny-ja"
+upstream_commit = "02ca41b3d9e73db07df9a13f316f2b7497a368e2"
+license = "Moonshine AI Community License"
+license_url = "https://github.com/moonshine-ai/moonshine/blob/main/LICENSE"
+reason = "Representative of all 12 non-English Moonshine fine-tunes (moonshine-{tiny,base}-{ar,ja,ko,uk,vi,zh}): excluded by repo license policy due to commercial registration requirement and US$1M annual revenue cap (explicitly excluded in docs/MODELS.md)."
+
+[[excluded]]
+id = "gigaam-multilingual-large-ctc"
+family = "gigaam"
+repo = "ai-sage/GigaAM-Multilingual"
+commit = ""
+upstream_repo = "ai-sage/GigaAM-Multilingual"
+upstream_commit = ""
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-Multilingual"
+reason = "Excluded due to missing official pre-built GGUF weights: transcribe.cpp v0.6.0 docs/models/gigaam.md states 'not published yet; No pre-built GGUF; convert it yourself'."
+
+[[excluded]]
+id = "nvidia-nemotron-3.5-asr-streaming-0.6b-upstream-gguf"
+family = "nemotron-asr"
+repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+commit = "ea30d66debe3740a08b573244286791d423d6b3e"
+upstream_repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+upstream_commit = "ea30d66debe3740a08b573244286791d423d6b3e"
+license = "OpenMDW-1.1"
+license_url = "https://openmdw.ai/license/1-1/"
+reason = "Excluded as runtime-incompatible GGUF: HF API gguf.architecture reports 'asr' (NeMo-Speech.cpp format), whereas transcribe.cpp v0.6.0 expects general.architecture = 'parakeet' (provided by handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf)."

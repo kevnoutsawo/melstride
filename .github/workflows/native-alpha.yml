@@ -1,0 +1,128 @@
+name: native-alpha
+
+# Build: package the pushed commit natively on Windows x86_64 and macOS arm64.
+# Verify: download the public release assets and run the same smoke test.
+# Publishes nothing and uses no secrets.
+on:
+  push:
+    branches:
+      - release/alpha-2
+      - release/verify-alpha-2
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v0.1.0-alpha.2
+  PYTHONUTF8: "1"
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/release/alpha-2'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-26]
+    steps:
+      # Before any checkout: stop CRLF conversion so hooks/scripts keep LF bytes.
+      - name: Disable git autocrlf
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify source commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git config core.autocrlf)" = "false"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rust-docs
+
+      - name: Assert native architecture
+        shell: bash
+        run: |
+          python - <<'PY'
+          import platform, sys
+          want = {"win32": "AMD64", "darwin": "arm64"}[sys.platform]
+          got = platform.machine()
+          assert got == want, f"expected {want}, got {got}"
+          PY
+          rustc -vV
+
+      - name: Package
+        shell: bash
+        run: python scripts/native_package.py
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys
+          a = glob.glob("dist/*.tar.gz") + glob.glob("dist/*.zip")
+          assert len(a) == 1, a
+          subprocess.check_call([sys.executable, "scripts/native_smoke.py", a[0]])
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.os }}-${{ github.sha }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+
+  verify:
+    if: github.ref == 'refs/heads/release/verify-alpha-2'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            suffix: windows-x86_64.zip
+          - os: macos-26
+            suffix: macos-arm64.tar.gz
+    steps:
+      - name: Checkout smoke test script (current branch)
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download public release asset (unauthenticated)
+        shell: bash
+        env:
+          ASSET_SUFFIX: ${{ matrix.suffix }}
+        run: |
+          asset="melstride-${RELEASE_TAG}-${ASSET_SUFFIX}"
+          mkdir -p dist
+          base="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          curl -fsSL --retry 3 -o "dist/${asset}" "${base}/${asset}"
+          curl -fsSL --retry 3 -o "dist/${asset}.sha256" "${base}/${asset}.sha256"
+          echo "ASSET=${asset}" >> "$GITHUB_ENV"
+
+      # Checks the .sha256 file, shipped files and licenses, version, pull and two runs.
+      - name: Smoke test
+        shell: bash
+        run: python scripts/native_smoke.py "dist/${ASSET}"

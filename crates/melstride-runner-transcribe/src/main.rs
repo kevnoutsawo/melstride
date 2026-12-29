@@ -5,13 +5,15 @@
 //!
 //! Architecture (docs/RUNNER.md D5):
 //! - Main thread (reader): reads frames from stdin, pushes `transcribe` + PCM
-//!   jobs into a FIFO queue, cancels queued jobs directly (replying `cancelled`),
-//!   and signals the running job's [`CancelSignal`] on `cancel` or stdin EOF.
+//!   and streaming ASR (`stream_begin` / `stream_feed` / `stream_finalize`) jobs
+//!   into a bounded FIFO queue, cancels queued jobs directly (replying
+//!   `cancelled`), and signals the running job's [`CancelSignal`] on `cancel` or
+//!   stdin EOF without blocking.
 //! - Compute thread: owns the loaded `Model` and single `Session`, pops jobs
-//!   one at a time, resets the cancel signal before each run, and writes JSON
-//!   responses through a mutex-guarded buffered stdout.
+//!   one at a time, resets the cancel signal before each run/stream, and writes
+//!   JSON responses through a mutex-guarded buffered stdout.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,39 +25,63 @@ use std::time::Instant;
 use clap::{Parser, ValueEnum};
 use melstride_core::TranscriptionSegment;
 use melstride_core::runner::{
-    FrameError, FrameKind, FramePipe, PROTOCOL_VERSION, ReadyMessage, ReadyOk, RunnerError,
-    RunnerErrorKind, RunnerRequest, RunnerResponse, RunnerTimings, TranscribeOk, claim_frame_pipe,
-    read_frame, read_frame_header, write_json,
+    FrameError, FrameKind, FramePipe, MAX_FRAME_LEN, MAX_STREAM_PCM_FRAME_LEN, PROTOCOL_VERSION,
+    ReadyMessage, ReadyOk, RunnerError, RunnerErrorKind, RunnerRequest, RunnerResponse,
+    RunnerTimings, TranscribeOk, TranscribeStreamResponse, TranscribeStreamUpdate,
+    claim_frame_pipe, read_frame, read_frame_header, write_json,
 };
 use transcribe_cpp::{
-    Backend, CancelToken, Device, DeviceType, Error as TranscribeError, Model, ModelOptions,
-    RunOptions, Session, SessionOptions, TimestampKind, Transcript, backend_available, devices,
+    Backend, CancelToken, CommitPolicy, Device, DeviceType, Error as TranscribeError, Model,
+    ModelOptions, RunOptions, Session, SessionOptions, Stream, StreamOptions, TimestampKind,
+    Transcript, backend_available, devices,
 };
 
 const SAMPLE_RATE: f32 = 16_000.0;
 
-/// Read the next frame, decoding a PCM payload straight into its sample buffer.
+/// Maximum queued PCM chunks per open stream so the reader thread stays
+/// non-blocking and runner memory stays strictly bounded.
+const MAX_STREAM_QUEUED_CHUNKS: usize = 16;
+
+/// Maximum concurrent open/queued stream entries tracked by the runner.
+const MAX_OPEN_STREAMS: usize = 16;
+
+/// Number of recently terminated stream IDs remembered so late pipelined
+/// `stream_feed`/`stream_finalize` frames after cancel/error/done are cleanly
+/// drained and ignored.
+const ENDED_STREAMS_CAP: usize = 128;
+
+/// Read the next frame, decoding a PCM payload straight into its sample buffer
+/// if it fits within `max_pcm_bytes`.
 ///
-/// Other frame kinds are drained and returned with no samples. A PCM payload whose
-/// length is not a multiple of 4 is also drained before `InvalidPcmLength` is
-/// returned, so the stream stays aligned on the next frame.
-fn read_pcm_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<f32>)>, FrameError> {
+/// Other frame kinds and oversize/misaligned PCM payloads (up to
+/// [`MAX_FRAME_LEN`]) are drained into a sink without allocating so the stream
+/// stays aligned on the next frame.
+fn read_pcm_frame_bounded(
+    r: &mut impl Read,
+    max_pcm_bytes: usize,
+) -> Result<Option<(FrameKind, Vec<f32>)>, FrameError> {
     let Some((kind, len)) = read_frame_header(r)? else {
         return Ok(None);
     };
-    if kind != FrameKind::Pcm || !len.is_multiple_of(4) {
+    if kind != FrameKind::Pcm || len > max_pcm_bytes || !len.is_multiple_of(4) {
         let drained = io::copy(&mut r.by_ref().take(len as u64), &mut io::sink())?;
         if drained != len as u64 {
             return Err(FrameError::UnexpectedEof);
         }
-        return if kind == FrameKind::Pcm {
-            Err(FrameError::InvalidPcmLength(len))
-        } else {
+        return if kind != FrameKind::Pcm {
             Ok(Some((kind, Vec::new())))
+        } else if len > max_pcm_bytes {
+            Err(FrameError::Oversize {
+                len,
+                max: max_pcm_bytes,
+            })
+        } else {
+            Err(FrameError::InvalidPcmLength(len))
         };
     }
 
-    // `len` is already capped by the header validation, so this allocation is bounded.
+    // `len` is already capped by `max_pcm_bytes` <= `MAX_FRAME_LEN`, so this
+    // allocation is strictly bounded.
     let mut pcm = vec![0.0f32; len / 4];
     r.read_exact(bytemuck::cast_slice_mut(&mut pcm))
         .map_err(|e| match e.kind() {
@@ -69,6 +95,11 @@ fn read_pcm_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<f32>)>, Fr
         }
     }
     Ok(Some((kind, pcm)))
+}
+
+/// Read the next frame using the full offline PCM payload ceiling.
+fn read_pcm_frame(r: &mut impl Read) -> Result<Option<(FrameKind, Vec<f32>)>, FrameError> {
+    read_pcm_frame_bounded(r, MAX_FRAME_LEN)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -151,6 +182,31 @@ struct Args {
     #[cfg(debug_assertions)]
     #[arg(long)]
     fake_detect_language: Option<String>,
+
+    /// Debug-only: advertise `supports_streaming: true` and serve native streaming ops.
+    #[cfg(debug_assertions)]
+    #[arg(long)]
+    fake_streaming: bool,
+
+    /// Debug-only: abort mid-stream after emitting an initial streaming update.
+    #[cfg(debug_assertions)]
+    #[arg(long)]
+    fake_crash_mid_stream: bool,
+
+    /// Debug-only: first N `stream_feed` chunks emit unchanged (`result_changed: false`) updates.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value_t = 0)]
+    fake_stream_silent_chunks: usize,
+
+    /// Debug-only: omit `supports_streaming` from the `ready` JSON to simulate an old runner.
+    #[cfg(debug_assertions)]
+    #[arg(long)]
+    fake_legacy_ready: bool,
+
+    /// Debug-only: pad each fake stream chunk's text with N bytes to exercise oversize responses.
+    #[cfg(debug_assertions)]
+    #[arg(long, default_value_t = 0)]
+    fake_stream_pad_bytes: usize,
 }
 
 /// Shared cancellation primitive bridging `transcribe-cpp`'s [`CancelToken`]
@@ -184,6 +240,10 @@ impl CancelSignal {
         *cancelled = false;
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
     #[cfg(debug_assertions)]
     fn sleep_cancellable(&self, duration: Duration) -> bool {
         if duration.is_zero() {
@@ -206,38 +266,224 @@ impl CancelSignal {
     }
 }
 
-struct Job {
+struct TranscribeJob {
     id: u64,
     language: Option<String>,
     pcm: Vec<f32>,
 }
 
+enum QueuedJob {
+    Transcribe(TranscribeJob),
+    Stream { id: u64, language: Option<String> },
+}
+
+impl QueuedJob {
+    fn id(&self) -> u64 {
+        match self {
+            QueuedJob::Transcribe(j) => j.id,
+            QueuedJob::Stream { id, .. } => *id,
+        }
+    }
+}
+
+enum StreamChunk {
+    Pcm(Vec<f32>),
+    Finalize,
+}
+
+struct StreamInbox {
+    chunks: VecDeque<StreamChunk>,
+    finalize_received: bool,
+    cancelled: bool,
+    failed_by_reader: Option<RunnerError>,
+}
+
+impl StreamInbox {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            finalize_received: false,
+            cancelled: false,
+            failed_by_reader: None,
+        }
+    }
+}
+
 struct QueueState {
-    queue: VecDeque<Job>,
+    queue: VecDeque<QueuedJob>,
+    streams: HashMap<u64, StreamInbox>,
+    ended_streams: VecDeque<u64>,
     running_id: Option<u64>,
     closed: bool,
 }
 
+impl QueueState {
+    fn has_request_id(&self, id: u64) -> bool {
+        self.running_id == Some(id)
+            || self.streams.contains_key(&id)
+            || self.queue.iter().any(|j| j.id() == id)
+    }
+
+    fn record_ended_stream(&mut self, id: u64) {
+        if !self.ended_streams.contains(&id) {
+            if self.ended_streams.len() >= ENDED_STREAMS_CAP {
+                self.ended_streams.pop_front();
+            }
+            self.ended_streams.push_back(id);
+        }
+    }
+
+    /// Fail an open stream from the reader thread. If the stream is currently
+    /// running on the compute thread, stores the error and signals cancellation
+    /// (returning `None`, because the compute thread will emit the single
+    /// terminal error after resetting the native stream). If the stream is
+    /// still queued, removes it immediately and returns `Some(error)` for the
+    /// reader thread to emit.
+    fn fail_stream_from_reader(
+        &mut self,
+        id: u64,
+        error: RunnerError,
+        cancel: &CancelSignal,
+    ) -> Option<RunnerError> {
+        if self.running_id == Some(id) {
+            if let Some(inbox) = self.streams.get_mut(&id) {
+                if !inbox.cancelled && inbox.failed_by_reader.is_none() {
+                    inbox.failed_by_reader = Some(error);
+                }
+                inbox.chunks.clear();
+            }
+            cancel.cancel();
+            None
+        } else {
+            if let Some(pos) = self.queue.iter().position(|j| j.id() == id) {
+                self.queue.remove(pos);
+            }
+            self.streams.remove(&id);
+            self.record_ended_stream(id);
+            Some(error)
+        }
+    }
+}
+
+fn cancelled_error() -> RunnerError {
+    RunnerError {
+        kind: RunnerErrorKind::Cancelled,
+        message: "cancelled".into(),
+    }
+}
+
+fn normalize_lang_hint(language: Option<&str>) -> Option<String> {
+    language
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+        .map(str::to_string)
+}
+
 /// Model-specific `transcribe.cpp` adapter (loads Parakeet GGUF, Whisper `.bin`,
-/// etc. and carries runtime capability metadata for the shared execution loop).
+/// streaming Parakeet/Moonshine/Voxtral GGUF, etc. and carries runtime
+/// capability metadata for the shared execution loop).
 struct TranscribeAdapter {
     // Held so `Session` stays bound to its loaded weights.
     _model: Model,
     session: Session,
     can_force_language: bool,
+    supports_streaming: bool,
     single_language: Option<String>,
 }
 
+struct RealStream<'a> {
+    stream: Stream<'a>,
+    can_force_language: bool,
+    single_language: Option<String>,
+    lang_hint: Option<String>,
+    total_samples: usize,
+    compute_ms: f64,
+}
+
+/// Snapshot strings for one stream update, without copies the parent never reads.
+///
+/// The parent ignores the strings of an update where nothing changed, and
+/// `display_text()` uses `committed + tentative`, falling back to `text` only
+/// when both are empty. So skip the snapshot when unchanged and drop the
+/// duplicate `text`, which halves the frame size and keeps long sessions under
+/// the 1 MiB JSON frame cap longer.
+fn update_texts(
+    changed: bool,
+    snapshot: impl FnOnce() -> (String, String, String),
+) -> (String, String, String) {
+    if !changed {
+        return Default::default();
+    }
+    let (full, committed, tentative) = snapshot();
+    if committed.is_empty() && tentative.is_empty() {
+        (full, committed, tentative)
+    } else {
+        (String::new(), committed, tentative)
+    }
+}
+
+impl RealStream<'_> {
+    fn feed(&mut self, pcm: &[f32]) -> Result<TranscribeStreamUpdate, RunnerError> {
+        let t0 = Instant::now();
+        let update = self.stream.feed(pcm).map_err(map_transcribe_error)?;
+        self.compute_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        self.total_samples = self.total_samples.saturating_add(pcm.len());
+        let changed = update.result_changed || update.committed_changed || update.tentative_changed;
+        let (text, committed, tentative) = update_texts(changed, || {
+            let t = self.stream.text();
+            (t.full, t.committed, t.tentative)
+        });
+        Ok(TranscribeStreamUpdate {
+            revision: update.revision,
+            result_changed: update.result_changed,
+            committed_changed: update.committed_changed,
+            tentative_changed: update.tentative_changed,
+            text,
+            committed,
+            tentative,
+            input_received_ms: update.input_received_ms,
+            audio_committed_ms: update.audio_committed_ms,
+            buffered_ms: update.buffered_ms,
+        })
+    }
+
+    fn finalize(&mut self) -> Result<TranscribeOk, RunnerError> {
+        let t0 = Instant::now();
+        let update = self.stream.finalize().map_err(map_transcribe_error)?;
+        self.compute_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        let snapshot = self.stream.snapshot();
+        let duration_s = if self.total_samples > 0 {
+            self.total_samples as f32 / SAMPLE_RATE
+        } else {
+            update.input_received_ms.max(0) as f32 / 1000.0
+        };
+        let segments = build_segments(&snapshot, duration_s);
+        let language = resolve_output_language(
+            snapshot.language.as_deref(),
+            self.can_force_language,
+            self.lang_hint.as_deref(),
+            self.single_language.as_deref(),
+        );
+        Ok(TranscribeOk {
+            text: snapshot.text.trim().to_string(),
+            language,
+            duration_s,
+            segments,
+            timings: RunnerTimings {
+                mel_ms: f64::from(snapshot.timings.mel_ms),
+                encode_ms: f64::from(snapshot.timings.encode_ms),
+                decode_ms: f64::from(snapshot.timings.decode_ms),
+                run_ms: Some(self.compute_ms),
+            },
+        })
+    }
+}
+
 impl TranscribeAdapter {
-    fn run(&mut self, job: &Job) -> RunnerResponse {
+    fn run(&mut self, job: &TranscribeJob) -> RunnerResponse {
         // transcribe.cpp expects `None` for auto-detection; passing `"auto"` fails
         // `accepts_language` on architectures that do not declare it as an alias.
-        let lang_hint = job
-            .language
-            .as_deref()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
-            .map(str::to_string);
+        let lang_hint = normalize_lang_hint(job.language.as_deref());
 
         let opts = RunOptions {
             language: lang_hint.clone(),
@@ -279,6 +525,237 @@ impl TranscribeAdapter {
             },
         }
     }
+
+    fn begin_stream(&mut self, language: Option<&str>) -> Result<RealStream<'_>, RunnerError> {
+        if !self.supports_streaming {
+            return Err(RunnerError {
+                kind: RunnerErrorKind::InvalidInput,
+                message: "loaded model does not support native streaming".into(),
+            });
+        }
+        let lang_hint = normalize_lang_hint(language);
+        let run_opts = RunOptions {
+            language: lang_hint.clone(),
+            timestamps: TimestampKind::Auto,
+            ..Default::default()
+        };
+        let stream_opts = StreamOptions {
+            commit_policy: CommitPolicy::Auto,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let stream = self
+            .session
+            .stream(&run_opts, &stream_opts)
+            .map_err(map_transcribe_error)?;
+        let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(RealStream {
+            stream,
+            can_force_language: self.can_force_language,
+            single_language: self.single_language.clone(),
+            lang_hint,
+            total_samples: 0,
+            compute_ms,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+struct FakeStream {
+    id: u64,
+    handled: u64,
+    delay_ms: u64,
+    ignore_cancel: bool,
+    crash_mid_stream: bool,
+    silent_chunks: usize,
+    pad_bytes: usize,
+    send_garbage: bool,
+    language: String,
+    chunks_seen: usize,
+    total_samples: usize,
+    revision: i32,
+    committed: String,
+    tentative: String,
+    full_text: String,
+    total_delay_ms: u64,
+}
+
+#[cfg(debug_assertions)]
+impl FakeStream {
+    fn feed(
+        &mut self,
+        pcm: &[f32],
+        cancel: &CancelSignal,
+    ) -> Result<TranscribeStreamUpdate, RunnerError> {
+        if let Some(idx) = pcm.iter().position(|s| !s.is_finite()) {
+            return Err(RunnerError {
+                kind: RunnerErrorKind::InvalidInput,
+                message: format!("non-finite PCM sample at index {idx}"),
+            });
+        }
+        if self.ignore_cancel {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        } else if cancel.sleep_cancellable(Duration::from_millis(self.delay_ms)) {
+            return Err(cancelled_error());
+        }
+        self.total_delay_ms = self.total_delay_ms.saturating_add(self.delay_ms);
+        self.chunks_seen += 1;
+        self.total_samples = self.total_samples.saturating_add(pcm.len());
+
+        if self.crash_mid_stream && self.chunks_seen >= 2 {
+            eprintln!(
+                "fake runner: deliberate mid-stream crash on request #{} (id={}, chunk={})",
+                self.handled, self.id, self.chunks_seen
+            );
+            let _ = io::stderr().flush();
+            std::process::abort();
+        }
+
+        let input_received_ms = (self.total_samples as i64 * 1000) / (SAMPLE_RATE as i64);
+        if self.chunks_seen <= self.silent_chunks {
+            let (text, committed, tentative) = update_texts(false, Default::default);
+            return Ok(TranscribeStreamUpdate {
+                revision: self.revision,
+                result_changed: false,
+                committed_changed: false,
+                tentative_changed: false,
+                text,
+                committed,
+                tentative,
+                input_received_ms,
+                audio_committed_ms: 0,
+                buffered_ms: input_received_ms,
+            });
+        }
+
+        let mut committed_changed = false;
+        if !self.tentative.is_empty() {
+            self.committed.push_str(&self.tentative);
+            committed_changed = true;
+        }
+        let token = format!(
+            "chunk{}({}){}",
+            self.chunks_seen,
+            pcm.len(),
+            "x".repeat(self.pad_bytes)
+        );
+        self.tentative = if self.committed.is_empty() {
+            token
+        } else {
+            format!(" {token}")
+        };
+        self.full_text = format!("{}{}", self.committed, self.tentative);
+        self.revision += 1;
+
+        let (text, committed, tentative) = update_texts(true, || {
+            (
+                self.full_text.clone(),
+                self.committed.clone(),
+                self.tentative.clone(),
+            )
+        });
+        Ok(TranscribeStreamUpdate {
+            revision: self.revision,
+            result_changed: true,
+            committed_changed,
+            tentative_changed: true,
+            text,
+            committed,
+            tentative,
+            input_received_ms,
+            audio_committed_ms: if committed_changed {
+                input_received_ms / 2
+            } else {
+                0
+            },
+            buffered_ms: 0,
+        })
+    }
+
+    fn finalize(&mut self, cancel: &CancelSignal) -> Result<TranscribeOk, RunnerError> {
+        if self.ignore_cancel {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+        } else if cancel.sleep_cancellable(Duration::from_millis(self.delay_ms)) {
+            return Err(cancelled_error());
+        }
+        self.total_delay_ms = self.total_delay_ms.saturating_add(self.delay_ms);
+        if self.crash_mid_stream && self.chunks_seen >= 1 {
+            eprintln!(
+                "fake runner: deliberate mid-stream crash on finalize request #{} (id={})",
+                self.handled, self.id
+            );
+            let _ = io::stderr().flush();
+            std::process::abort();
+        }
+        let duration_s = self.total_samples as f32 / SAMPLE_RATE;
+        let text = if self.total_samples == 0 {
+            String::new()
+        } else if !self.full_text.is_empty() {
+            self.full_text.trim().to_string()
+        } else {
+            format!("fake stream: {} samples", self.total_samples)
+        };
+        let segments = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![TranscriptionSegment {
+                start: 0.0,
+                end: duration_s,
+                text: text.clone(),
+            }]
+        };
+        Ok(TranscribeOk {
+            text,
+            language: self.language.clone(),
+            duration_s,
+            segments,
+            timings: RunnerTimings {
+                mel_ms: 0.0,
+                encode_ms: self.total_delay_ms as f64,
+                decode_ms: 0.0,
+                run_ms: Some(self.total_delay_ms as f64),
+            },
+        })
+    }
+}
+
+enum ActiveStream<'a> {
+    Real(RealStream<'a>),
+    #[cfg(debug_assertions)]
+    Fake(FakeStream),
+}
+
+impl ActiveStream<'_> {
+    fn feed(
+        &mut self,
+        pcm: &[f32],
+        _cancel: &CancelSignal,
+    ) -> Result<TranscribeStreamUpdate, RunnerError> {
+        match self {
+            ActiveStream::Real(s) => s.feed(pcm),
+            #[cfg(debug_assertions)]
+            ActiveStream::Fake(s) => s.feed(pcm, _cancel),
+        }
+    }
+
+    fn finalize(&mut self, _cancel: &CancelSignal) -> Result<TranscribeOk, RunnerError> {
+        match self {
+            ActiveStream::Real(s) => s.finalize(),
+            #[cfg(debug_assertions)]
+            ActiveStream::Fake(s) => s.finalize(_cancel),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn should_send_garbage(&self) -> bool {
+        matches!(
+            self,
+            ActiveStream::Fake(FakeStream {
+                send_garbage: true,
+                ..
+            })
+        )
+    }
 }
 
 enum Engine {
@@ -288,17 +765,21 @@ enum Engine {
         delay_ms: u64,
         ignore_cancel: bool,
         crash_after: Option<u64>,
+        crash_mid_stream: bool,
         garbage_after: Option<u64>,
         panic_after: Option<u64>,
         print_stdout: bool,
         can_force_language: bool,
+        supports_streaming: bool,
+        silent_chunks: usize,
+        stream_pad_bytes: usize,
         detect_language: String,
         handled: u64,
     },
 }
 
 impl Engine {
-    fn run(&mut self, job: &Job, _cancel: &CancelSignal) -> RunnerResponse {
+    fn run(&mut self, job: &TranscribeJob, _cancel: &CancelSignal) -> RunnerResponse {
         match self {
             Engine::Real(adapter) => adapter.run(job),
             #[cfg(debug_assertions)]
@@ -324,6 +805,88 @@ impl Engine {
                 job,
                 _cancel,
             ),
+        }
+    }
+
+    fn begin_stream(
+        &mut self,
+        _id: u64,
+        language: Option<&str>,
+    ) -> Result<ActiveStream<'_>, RunnerError> {
+        match self {
+            Engine::Real(adapter) => adapter.begin_stream(language).map(ActiveStream::Real),
+            #[cfg(debug_assertions)]
+            Engine::Fake {
+                delay_ms,
+                ignore_cancel,
+                crash_after,
+                crash_mid_stream,
+                garbage_after,
+                panic_after,
+                print_stdout,
+                can_force_language,
+                supports_streaming,
+                silent_chunks,
+                stream_pad_bytes,
+                detect_language,
+                handled,
+            } => {
+                let id = _id;
+                *handled += 1;
+                if *print_stdout {
+                    println!(
+                        "stray stdout noise before stream request #{} (id={id})",
+                        *handled
+                    );
+                    let _ = io::stdout().flush();
+                    emit_fake_c_stdout(c"stray C stdout noise before fake stream request");
+                }
+                if panic_after.is_some_and(|n| *handled > n) {
+                    panic!(
+                        "fake runner: deliberate panic on stream request #{} (id={id})",
+                        *handled
+                    );
+                }
+                if crash_after.is_some_and(|n| *handled >= n) {
+                    eprintln!(
+                        "fake runner: deliberate crash on stream request #{} (id={id})",
+                        *handled
+                    );
+                    let _ = io::stderr().flush();
+                    std::process::abort();
+                }
+                if !*supports_streaming {
+                    return Err(RunnerError {
+                        kind: RunnerErrorKind::InvalidInput,
+                        message: "loaded model does not support native streaming".into(),
+                    });
+                }
+                let hint = normalize_lang_hint(language);
+                let detected = (!detect_language.is_empty()).then_some(detect_language.as_str());
+                let resolved_lang = if *can_force_language {
+                    hint.as_deref().or(detected).unwrap_or("").to_string()
+                } else {
+                    detected.unwrap_or("").to_string()
+                };
+                Ok(ActiveStream::Fake(FakeStream {
+                    id,
+                    handled: *handled,
+                    delay_ms: *delay_ms,
+                    ignore_cancel: *ignore_cancel,
+                    crash_mid_stream: *crash_mid_stream,
+                    silent_chunks: *silent_chunks,
+                    pad_bytes: *stream_pad_bytes,
+                    send_garbage: garbage_after.is_some_and(|n| *handled > n),
+                    language: resolved_lang,
+                    chunks_seen: 0,
+                    total_samples: 0,
+                    revision: 0,
+                    committed: String::new(),
+                    tentative: String::new(),
+                    full_text: String::new(),
+                    total_delay_ms: 0,
+                }))
+            }
         }
     }
 
@@ -365,7 +928,7 @@ fn run_fake(
     can_force_language: bool,
     detect_language: &str,
     handled: &mut u64,
-    job: &Job,
+    job: &TranscribeJob,
     cancel: &CancelSignal,
 ) -> RunnerResponse {
     *handled += 1;
@@ -470,6 +1033,7 @@ fn map_transcribe_error(err: TranscribeError) -> RunnerError {
         TranscribeError::Aborted { .. } => RunnerErrorKind::Cancelled,
         TranscribeError::InvalidArgument(_)
         | TranscribeError::Unsupported(_)
+        | TranscribeError::NotImplemented(_)
         | TranscribeError::InputTooLong(_)
         | TranscribeError::InputTooShort(_)
         | TranscribeError::Nul(_) => RunnerErrorKind::InvalidInput,
@@ -800,6 +1364,7 @@ fn load_real_engine(
 
     let can_force_language =
         supports_forced_language(&arch, &caps.languages, caps.supports_language_detect);
+    let supports_streaming = caps.supports_streaming;
     let single_language = (caps.languages.len() == 1).then(|| caps.languages[0].clone());
 
     let effective_threads = if args.threads > 0 {
@@ -818,6 +1383,7 @@ fn load_real_engine(
         threads: effective_threads,
         languages: caps.languages,
         can_force_language,
+        supports_streaming,
         load_ms,
         warmup_ms,
         rss_mb: read_rss_mb(),
@@ -827,6 +1393,7 @@ fn load_real_engine(
         _model: model,
         session,
         can_force_language,
+        supports_streaming,
         single_language,
     });
     Ok((engine, ready))
@@ -845,6 +1412,7 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
             BackendArg::Vulkan => "vulkan",
         };
         let can_force_language = !args.fake_no_force_language;
+        let supports_streaming = args.fake_streaming && !args.fake_legacy_ready;
         let detect_language = args
             .fake_detect_language
             .clone()
@@ -857,6 +1425,7 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
             threads: args.threads,
             languages: Vec::new(),
             can_force_language,
+            supports_streaming,
             load_ms: 0.0,
             warmup_ms: 0.0,
             rss_mb: read_rss_mb(),
@@ -866,10 +1435,14 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
             delay_ms: args.fake_delay_ms,
             ignore_cancel: args.fake_ignore_cancel,
             crash_after: args.fake_crash_after,
+            crash_mid_stream: args.fake_crash_mid_stream,
             garbage_after: args.fake_garbage_after,
             panic_after: args.fake_panic_after,
             print_stdout: args.fake_print_stdout,
             can_force_language,
+            supports_streaming,
+            silent_chunks: args.fake_stream_silent_chunks,
+            stream_pad_bytes: args.fake_stream_pad_bytes,
             detect_language,
             handled: 0,
         };
@@ -883,14 +1456,77 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
     load_real_engine(model_path, args, cancel)
 }
 
-fn send_response(stdout: &Mutex<BufWriter<FramePipe>>, resp: &RunnerResponse) {
+/// A write error on the frame pipe other than "parent closed" (`BrokenPipe`):
+/// a frame may be half written, so nothing sent later can be trusted. Exit at
+/// once; the parent sees EOF and reports `RunnerCrashed` right away instead of
+/// waiting for a deadline and then killing us.
+fn fail_fast(err: &FrameError) -> ! {
+    eprintln!("runner: fatal frame pipe error: {err}; exiting");
+    let _ = io::stderr().flush();
+    std::process::exit(1);
+}
+
+fn is_broken_pipe(err: &FrameError) -> bool {
+    matches!(err, FrameError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe)
+}
+
+/// Write one response frame, never leaving the parent without a terminal frame.
+///
+/// - Written: returns `true`.
+/// - Parent closed (`BrokenPipe`): returns `false`, nothing to tell.
+/// - Frame cannot be built (`Oversize`, serialization): the framing layer
+///   rejects it before any byte reaches the pipe, so the stream is still in
+///   sync. Send the small `substitute` error frame instead and return `false`.
+/// - Any other I/O error: [`fail_fast`].
+fn send_guarded(
+    stdout: &Mutex<BufWriter<FramePipe>>,
+    send: impl FnOnce(&mut BufWriter<FramePipe>) -> Result<(), FrameError>,
+    substitute: impl FnOnce(&mut BufWriter<FramePipe>, RunnerError) -> Result<(), FrameError>,
+) -> bool {
     let mut out = stdout.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = write_json(&mut *out, resp) {
-        // Parent closing stdout during shutdown is expected; log other I/O errors.
-        if !matches!(&e, FrameError::Io(io_err) if io_err.kind() == io::ErrorKind::BrokenPipe) {
-            eprintln!("runner: failed to write response: {e}");
+    match send(&mut out) {
+        Ok(()) => true,
+        Err(e) if is_broken_pipe(&e) => false,
+        Err(e @ FrameError::Io(_)) => fail_fast(&e),
+        Err(e) => {
+            eprintln!("runner: response not sent: {e}");
+            let error = RunnerError {
+                kind: RunnerErrorKind::Inference,
+                message: format!("response not sent: {e}"),
+            };
+            match substitute(&mut out, error) {
+                Ok(()) => {}
+                Err(e) if is_broken_pipe(&e) => {}
+                Err(e) => fail_fast(&e),
+            }
+            false
         }
     }
+}
+
+fn send_response(stdout: &Mutex<BufWriter<FramePipe>>, resp: &RunnerResponse) {
+    let id = resp.id();
+    send_guarded(
+        stdout,
+        |out| write_json(out, resp),
+        |out, error| write_json(out, &RunnerResponse::Err { id, error }),
+    );
+}
+
+/// Write one streaming transcription response frame. Returns `true` only if
+/// `resp` itself was sent. On `false` the stream is over for the parent: it was
+/// closed, or `resp` was too large and a small terminal `Err` took its place.
+/// Callers must abandon the stream either way.
+fn send_stream_response(
+    stdout: &Mutex<BufWriter<FramePipe>>,
+    resp: &TranscribeStreamResponse,
+) -> bool {
+    let id = resp.id();
+    send_guarded(
+        stdout,
+        |out| write_json(out, resp),
+        |out, error| write_json(out, &TranscribeStreamResponse::Err { id, error }),
+    )
 }
 
 #[cfg(debug_assertions)]
@@ -900,6 +1536,168 @@ fn send_garbage_frame(stdout: &Mutex<BufWriter<FramePipe>>) {
     let frame = [1u8, 0, 0, 0, 0xFF, 0x00];
     let _ = out.write_all(&frame);
     let _ = out.flush();
+}
+
+enum StreamAction {
+    Chunk(StreamChunk),
+    Abort(RunnerError),
+}
+
+fn finish_stream_state(shared: &(Mutex<QueueState>, Condvar), id: u64) -> Option<RunnerError> {
+    let (lock, _) = shared;
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let reader_err = st.streams.remove(&id).and_then(|s| s.failed_by_reader);
+    st.record_ended_stream(id);
+    st.running_id = None;
+    reader_err
+}
+
+fn run_stream_job(
+    engine: &mut Engine,
+    id: u64,
+    language: Option<&str>,
+    shared: &(Mutex<QueueState>, Condvar),
+    cancel: &CancelSignal,
+    stdout: &Mutex<BufWriter<FramePipe>>,
+) {
+    let mut active_stream = match engine.begin_stream(id, language) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let reader_err = finish_stream_state(shared, id);
+            let error = reader_err.unwrap_or(error);
+            let _ = send_stream_response(stdout, &TranscribeStreamResponse::Err { id, error });
+            return;
+        }
+    };
+
+    #[cfg(debug_assertions)]
+    if active_stream.should_send_garbage() {
+        drop(active_stream);
+        let _ = finish_stream_state(shared, id);
+        send_garbage_frame(stdout);
+        return;
+    }
+
+    // Check if the stream was cancelled or rejected by the reader while
+    // `begin_stream` was executing before emitting `Started`.
+    let (lock, cvar) = shared;
+    {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_abort = if st.closed {
+            Some(cancelled_error())
+        } else {
+            match st.streams.get_mut(&id) {
+                None => Some(cancelled_error()),
+                Some(inbox) => inbox
+                    .failed_by_reader
+                    .take()
+                    .or_else(|| inbox.cancelled.then(cancelled_error)),
+            }
+        };
+        if let Some(error) = pre_abort {
+            st.streams.remove(&id);
+            st.record_ended_stream(id);
+            st.running_id = None;
+            drop(st);
+            drop(active_stream);
+            let _ = send_stream_response(stdout, &TranscribeStreamResponse::Err { id, error });
+            return;
+        }
+    }
+
+    if !send_stream_response(stdout, &TranscribeStreamResponse::Started { id }) {
+        drop(active_stream);
+        let _ = finish_stream_state(shared, id);
+        return;
+    }
+
+    loop {
+        let action = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.closed {
+                    break StreamAction::Abort(cancelled_error());
+                }
+                let Some(inbox) = st.streams.get_mut(&id) else {
+                    break StreamAction::Abort(cancelled_error());
+                };
+                if let Some(err) = inbox.failed_by_reader.take() {
+                    break StreamAction::Abort(err);
+                }
+                if inbox.cancelled {
+                    break StreamAction::Abort(cancelled_error());
+                }
+                if let Some(chunk) = inbox.chunks.pop_front() {
+                    break StreamAction::Chunk(chunk);
+                }
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match action {
+            StreamAction::Abort(error) => {
+                // Dropping `active_stream` runs `transcribe_stream_reset` and
+                // returns the session to IDLE before clearing `running_id`.
+                drop(active_stream);
+                let reader_err = finish_stream_state(shared, id);
+                let error = reader_err.unwrap_or(error);
+                let _ = send_stream_response(stdout, &TranscribeStreamResponse::Err { id, error });
+                return;
+            }
+            StreamAction::Chunk(StreamChunk::Pcm(pcm)) => match active_stream.feed(&pcm, cancel) {
+                Ok(update) => {
+                    // `false` = parent closed, or the update was too large and a
+                    // terminal `Err` was already sent in its place: end the stream.
+                    if !cancel.is_cancelled()
+                        && !send_stream_response(
+                            stdout,
+                            &TranscribeStreamResponse::Update { id, update },
+                        )
+                    {
+                        drop(active_stream);
+                        let _ = finish_stream_state(shared, id);
+                        return;
+                    }
+                }
+                Err(error) => {
+                    drop(active_stream);
+                    let reader_err = finish_stream_state(shared, id);
+                    let error = if error.kind == RunnerErrorKind::Cancelled {
+                        reader_err.unwrap_or(error)
+                    } else {
+                        error
+                    };
+                    let _ =
+                        send_stream_response(stdout, &TranscribeStreamResponse::Err { id, error });
+                    return;
+                }
+            },
+            StreamAction::Chunk(StreamChunk::Finalize) => {
+                let result = active_stream.finalize(cancel);
+                drop(active_stream);
+                let reader_err = finish_stream_state(shared, id);
+                let resp = match result {
+                    Ok(output) => {
+                        if let Some(err) = reader_err {
+                            TranscribeStreamResponse::Err { id, error: err }
+                        } else {
+                            TranscribeStreamResponse::Done { id, output }
+                        }
+                    }
+                    Err(error) => {
+                        let error = if error.kind == RunnerErrorKind::Cancelled {
+                            reader_err.unwrap_or(error)
+                        } else {
+                            error
+                        };
+                        TranscribeStreamResponse::Err { id, error }
+                    }
+                };
+                let _ = send_stream_response(stdout, &resp);
+                return;
+            }
+        }
+    }
 }
 
 fn run_compute_loop(
@@ -917,7 +1715,7 @@ fn run_compute_loop(
                     // Reset cancellation while holding the queue lock so a
                     // concurrent `cancel` for this id cannot be lost, and a
                     // late `cancel` for the previous id cannot affect this one.
-                    st.running_id = Some(job.id);
+                    st.running_id = Some(job.id());
                     cancel.reset();
                     break job;
                 }
@@ -928,17 +1726,31 @@ fn run_compute_loop(
             }
         };
 
-        let resp = engine.run(&job, &cancel);
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.running_id = None;
+        match job {
+            QueuedJob::Transcribe(job) => {
+                let resp = engine.run(&job, &cancel);
+                {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running_id = None;
+                }
+                #[cfg(debug_assertions)]
+                if engine.should_send_garbage() {
+                    send_garbage_frame(&stdout);
+                    continue;
+                }
+                send_response(&stdout, &resp);
+            }
+            QueuedJob::Stream { id, language } => {
+                run_stream_job(
+                    &mut engine,
+                    id,
+                    language.as_deref(),
+                    &shared,
+                    &cancel,
+                    &stdout,
+                );
+            }
         }
-        #[cfg(debug_assertions)]
-        if engine.should_send_garbage() {
-            send_garbage_frame(&stdout);
-            continue;
-        }
-        send_response(&stdout, &resp);
     }
 }
 
@@ -975,7 +1787,22 @@ fn main() -> ExitCode {
 
     {
         let mut out = stdout.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = write_json(&mut *out, &ReadyMessage::Ok(ready)) {
+        #[cfg(debug_assertions)]
+        let legacy_ready = args.fake && args.fake_legacy_ready;
+        #[cfg(not(debug_assertions))]
+        let legacy_ready = false;
+
+        let write_res = if legacy_ready {
+            let mut val =
+                serde_json::to_value(ReadyMessage::Ok(ready)).expect("serialize ReadyMessage::Ok");
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("supports_streaming");
+            }
+            write_json(&mut *out, &val)
+        } else {
+            write_json(&mut *out, &ReadyMessage::Ok(ready))
+        };
+        if let Err(e) = write_res {
             eprintln!("runner: failed to write ready message: {e}");
             return ExitCode::from(1);
         }
@@ -991,6 +1818,8 @@ fn main() -> ExitCode {
     let shared = Arc::new((
         Mutex::new(QueueState {
             queue: VecDeque::new(),
+            streams: HashMap::new(),
+            ended_streams: VecDeque::new(),
             running_id: None,
             closed: false,
         }),
@@ -1090,8 +1919,183 @@ fn main() -> ExitCode {
 
                         let (lock, cvar) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        st.queue.push_back(Job { id, language, pcm });
-                        cvar.notify_one();
+                        st.queue.push_back(QueuedJob::Transcribe(TranscribeJob {
+                            id,
+                            language,
+                            pcm,
+                        }));
+                        cvar.notify_all();
+                    }
+                    RunnerRequest::StreamBegin { id, language } => {
+                        let reject = {
+                            let (lock, cvar) = &*shared;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.has_request_id(id) {
+                                Some(RunnerError {
+                                    kind: RunnerErrorKind::InvalidInput,
+                                    message: format!("duplicate request id {id}"),
+                                })
+                            } else if st.streams.len() >= MAX_OPEN_STREAMS {
+                                Some(RunnerError {
+                                    kind: RunnerErrorKind::InvalidInput,
+                                    message: format!(
+                                        "too many open streaming sessions (max {MAX_OPEN_STREAMS})"
+                                    ),
+                                })
+                            } else {
+                                st.streams.insert(id, StreamInbox::new());
+                                st.queue.push_back(QueuedJob::Stream { id, language });
+                                cvar.notify_all();
+                                None
+                            }
+                        };
+                        if let Some(error) = reject {
+                            let _ = send_stream_response(
+                                &stdout,
+                                &TranscribeStreamResponse::Err { id, error },
+                            );
+                        }
+                    }
+                    RunnerRequest::StreamFeed { id } => {
+                        // A stream_feed JSON frame must be followed immediately by its
+                        // bounded PCM frame. Oversize/misaligned payloads are drained so
+                        // the framing stays synchronized.
+                        let pcm = match read_pcm_frame_bounded(&mut stdin, MAX_STREAM_PCM_FRAME_LEN)
+                        {
+                            Ok(Some((FrameKind::Pcm, pcm))) => Ok(pcm),
+                            Err(
+                                e @ (FrameError::InvalidPcmLength(_) | FrameError::Oversize { .. }),
+                            ) => Err(e),
+                            Ok(Some((other, _))) => {
+                                eprintln!(
+                                    "runner: protocol error: expected PCM frame after stream_feed id={id}, got {other:?}"
+                                );
+                                exit_code = ExitCode::from(1);
+                                break;
+                            }
+                            Ok(None) => {
+                                eprintln!(
+                                    "runner: protocol error: EOF before PCM frame for stream_feed id={id}"
+                                );
+                                exit_code = ExitCode::from(1);
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "runner: frame error reading PCM for stream_feed id={id}: {e}"
+                                );
+                                exit_code = ExitCode::from(1);
+                                break;
+                            }
+                        };
+
+                        let immediate_err = {
+                            let (lock, cvar) = &*shared;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(inbox) = st.streams.get_mut(&id) {
+                                if inbox.cancelled || inbox.failed_by_reader.is_some() {
+                                    None
+                                } else if inbox.finalize_received {
+                                    let err = RunnerError {
+                                        kind: RunnerErrorKind::InvalidInput,
+                                        message: "stream_feed received after stream_finalize"
+                                            .into(),
+                                    };
+                                    let res = st.fail_stream_from_reader(id, err, &cancel);
+                                    cvar.notify_all();
+                                    res
+                                } else {
+                                    match pcm {
+                                        Ok(samples) if samples.is_empty() => {
+                                            let err = RunnerError {
+                                                kind: RunnerErrorKind::InvalidInput,
+                                                message: "empty PCM chunk".into(),
+                                            };
+                                            let res = st.fail_stream_from_reader(id, err, &cancel);
+                                            cvar.notify_all();
+                                            res
+                                        }
+                                        Ok(samples) => {
+                                            if inbox.chunks.len() >= MAX_STREAM_QUEUED_CHUNKS {
+                                                let err = RunnerError {
+                                                    kind: RunnerErrorKind::InvalidInput,
+                                                    message: format!(
+                                                        "stream input queue limit exceeded (max {MAX_STREAM_QUEUED_CHUNKS} chunks)"
+                                                    ),
+                                                };
+                                                let res =
+                                                    st.fail_stream_from_reader(id, err, &cancel);
+                                                cvar.notify_all();
+                                                res
+                                            } else {
+                                                inbox.chunks.push_back(StreamChunk::Pcm(samples));
+                                                cvar.notify_all();
+                                                None
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let err = RunnerError {
+                                                kind: RunnerErrorKind::InvalidInput,
+                                                message: e.to_string(),
+                                            };
+                                            let res = st.fail_stream_from_reader(id, err, &cancel);
+                                            cvar.notify_all();
+                                            res
+                                        }
+                                    }
+                                }
+                            } else if st.ended_streams.contains(&id) {
+                                None
+                            } else {
+                                Some(RunnerError {
+                                    kind: RunnerErrorKind::InvalidInput,
+                                    message: format!("unknown stream id {id}"),
+                                })
+                            }
+                        };
+                        if let Some(error) = immediate_err {
+                            let _ = send_stream_response(
+                                &stdout,
+                                &TranscribeStreamResponse::Err { id, error },
+                            );
+                        }
+                    }
+                    RunnerRequest::StreamFinalize { id } => {
+                        let immediate_err = {
+                            let (lock, cvar) = &*shared;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(inbox) = st.streams.get_mut(&id) {
+                                if inbox.cancelled || inbox.failed_by_reader.is_some() {
+                                    None
+                                } else if inbox.finalize_received {
+                                    let err = RunnerError {
+                                        kind: RunnerErrorKind::InvalidInput,
+                                        message: "duplicate stream_finalize".into(),
+                                    };
+                                    let res = st.fail_stream_from_reader(id, err, &cancel);
+                                    cvar.notify_all();
+                                    res
+                                } else {
+                                    inbox.finalize_received = true;
+                                    inbox.chunks.push_back(StreamChunk::Finalize);
+                                    cvar.notify_all();
+                                    None
+                                }
+                            } else if st.ended_streams.contains(&id) {
+                                None
+                            } else {
+                                Some(RunnerError {
+                                    kind: RunnerErrorKind::InvalidInput,
+                                    message: format!("unknown stream id {id}"),
+                                })
+                            }
+                        };
+                        if let Some(error) = immediate_err {
+                            let _ = send_stream_response(
+                                &stdout,
+                                &TranscribeStreamResponse::Err { id, error },
+                            );
+                        }
                     }
                     RunnerRequest::Chat { id, .. } => {
                         send_response(
@@ -1108,13 +2112,22 @@ fn main() -> ExitCode {
                     }
                     RunnerRequest::Cancel { id } => {
                         let removed = {
-                            let (lock, _) = &*shared;
+                            let (lock, cvar) = &*shared;
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             if st.running_id == Some(id) {
+                                if let Some(inbox) = st.streams.get_mut(&id) {
+                                    inbox.cancelled = true;
+                                    inbox.chunks.clear();
+                                }
                                 cancel.cancel();
+                                cvar.notify_all();
                                 false
-                            } else if let Some(pos) = st.queue.iter().position(|j| j.id == id) {
-                                st.queue.remove(pos);
+                            } else if let Some(pos) = st.queue.iter().position(|j| j.id() == id) {
+                                let removed_job = st.queue.remove(pos);
+                                if matches!(removed_job, Some(QueuedJob::Stream { .. })) {
+                                    st.streams.remove(&id);
+                                    st.record_ended_stream(id);
+                                }
                                 true
                             } else {
                                 false
@@ -1125,10 +2138,7 @@ fn main() -> ExitCode {
                                 &stdout,
                                 &RunnerResponse::Err {
                                     id,
-                                    error: RunnerError {
-                                        kind: RunnerErrorKind::Cancelled,
-                                        message: "cancelled".into(),
-                                    },
+                                    error: cancelled_error(),
                                 },
                             );
                         }
@@ -1155,6 +2165,10 @@ fn main() -> ExitCode {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         st.queue.clear();
+        for inbox in st.streams.values_mut() {
+            inbox.cancelled = true;
+            inbox.chunks.clear();
+        }
         if st.running_id.is_some() {
             cancel.cancel();
         }
@@ -1208,6 +2222,24 @@ mod tests {
         };
         let caption = &build_segments(&tokens, 1.0)[0];
         assert_eq!((caption.start, caption.end), (0.0, 1.0));
+    }
+
+    #[test]
+    fn update_texts_skips_unchanged_and_duplicate_full_text() {
+        let snap = || ("ab cd".to_string(), "ab".to_string(), " cd".to_string());
+        // Unchanged: snapshot is never taken.
+        let none = update_texts(false, || panic!("snapshot taken for unchanged update"));
+        assert_eq!(none, Default::default());
+        // Changed with committed/tentative: `text` duplicate dropped.
+        assert_eq!(
+            update_texts(true, snap),
+            (String::new(), "ab".into(), " cd".into())
+        );
+        // Changed but only `full` available: kept, so `display_text()` still works.
+        assert_eq!(
+            update_texts(true, || ("hi".into(), String::new(), String::new())),
+            ("hi".to_string(), String::new(), String::new())
+        );
     }
 
     #[test]
@@ -1424,5 +2456,82 @@ mod tests {
         assert_eq!(segs[0].start, 0.5);
         assert_eq!(segs[0].end, 1.5);
         assert_eq!(segs[0].text, "Hello world.");
+    }
+
+    #[test]
+    fn read_pcm_frame_bounded_drains_oversize_stream_chunk_without_desync() {
+        use melstride_core::runner::{write_frame, write_pcm};
+
+        let mut wire = Vec::new();
+        // 32 bytes > 16-byte stream cap, followed by a valid JSON and PCM frame.
+        write_pcm(&mut wire, &[0.25f32; 8]).unwrap();
+        write_frame(&mut wire, FrameKind::Json, b"{}").unwrap();
+        write_pcm(&mut wire, &[0.75f32; 2]).unwrap();
+
+        let mut r = wire.as_slice();
+        assert!(matches!(
+            read_pcm_frame_bounded(&mut r, 16),
+            Err(FrameError::Oversize { len: 32, max: 16 })
+        ));
+        let (kind, _) = read_pcm_frame_bounded(&mut r, 16).unwrap().unwrap();
+        assert_eq!(kind, FrameKind::Json);
+        let (kind, pcm) = read_pcm_frame_bounded(&mut r, 16).unwrap().unwrap();
+        assert_eq!(kind, FrameKind::Pcm);
+        assert_eq!(pcm, [0.75, 0.75]);
+    }
+
+    #[test]
+    fn map_transcribe_error_maps_not_implemented_and_aborted() {
+        let not_impl = map_transcribe_error(TranscribeError::NotImplemented("no stream".into()));
+        assert_eq!(not_impl.kind, RunnerErrorKind::InvalidInput);
+
+        let aborted = map_transcribe_error(TranscribeError::Aborted {
+            message: "cancelled".into(),
+            partial: None,
+        });
+        assert_eq!(aborted.kind, RunnerErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn queue_state_fail_stream_from_reader_handles_queued_vs_running() {
+        let cancel = CancelSignal::new();
+        let mut st = QueueState {
+            queue: VecDeque::new(),
+            streams: HashMap::new(),
+            ended_streams: VecDeque::new(),
+            running_id: None,
+            closed: false,
+        };
+
+        // Queued stream: removed immediately and returned for reader emission.
+        st.streams.insert(1, StreamInbox::new());
+        st.queue.push_back(QueuedJob::Stream {
+            id: 1,
+            language: None,
+        });
+        let err = RunnerError {
+            kind: RunnerErrorKind::InvalidInput,
+            message: "bad chunk".into(),
+        };
+        let returned = st.fail_stream_from_reader(1, err.clone(), &cancel);
+        assert_eq!(returned, Some(err.clone()));
+        assert!(!st.streams.contains_key(&1));
+        assert!(st.queue.is_empty());
+        assert!(st.ended_streams.contains(&1));
+        assert!(!cancel.is_cancelled());
+
+        // Running stream: records reader error, clears buffered chunks, signals cancel.
+        let mut running_inbox = StreamInbox::new();
+        running_inbox
+            .chunks
+            .push_back(StreamChunk::Pcm(vec![0.1; 16]));
+        st.streams.insert(2, running_inbox);
+        st.running_id = Some(2);
+        let returned = st.fail_stream_from_reader(2, err.clone(), &cancel);
+        assert!(returned.is_none());
+        assert!(cancel.is_cancelled());
+        let inbox = st.streams.get(&2).unwrap();
+        assert!(inbox.chunks.is_empty());
+        assert_eq!(inbox.failed_by_reader, Some(err));
     }
 }

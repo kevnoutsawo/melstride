@@ -6,8 +6,9 @@
 # hash to `sha256` is discarded.
 #
 # Licences were checked against each model card (Whisper/chat 2026-11-09,
-# Parakeet 2026-12-16). Every entry declares its `runtime`:
-#   - "transcribe.cpp" : melstride-runner-transcribe subprocess (Whisper .bin, Parakeet GGUF)
+# Parakeet 2026-12-16, transcribe.cpp v0.6.0 GGUF expansion 2026-12-29; see
+# `crates/melstride-models/provenance.toml`). Every entry declares its `runtime`:
+#   - "transcribe.cpp" : melstride-runner-transcribe subprocess (Whisper .bin, GGUF)
 #   - "whisper.cpp"    : legacy / in-process whisper-rs (unsupported by this engine)
 #   - "llama.cpp"      : chat GGUF entries (pulled now; runner in Phase 4 slice 3)
 
@@ -171,6 +172,388 @@ license_url = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3"
 download_url = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q4_K_M.gguf"
 sha256 = "b68557be1e3c40207fd7c4bd9d63f1d3316b963f15325bfb0cc16a8bb0ffd181"
 quantizations = ["q4"]
+
+# ── Transcribe: Moonshine (MIT English-only; non-English Community License excluded) ──
+
+[[model]]
+id = "moonshine-tiny"
+reference = "moonshine:tiny"
+default = true
+name = "Moonshine Tiny (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 35466912
+min_ram_mb = 256
+min_tier = "T0"
+accuracy_tier = "low"
+speed_tier = "realtime"
+languages = ["en"]
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-tiny-gguf/blob/c71a93b8f1cb2b7f7336f31bb54bc96960c16f41/LICENSE"
+download_url = "https://huggingface.co/handy-computer/moonshine-tiny-gguf/resolve/c71a93b8f1cb2b7f7336f31bb54bc96960c16f41/moonshine-tiny-Q8_0.gguf"
+sha256 = "2fd348d7b38f97d309cc3ec6848f3f57f537b80244950f07d2637e463f95a3a1"
+quantizations = ["q8"]
+
+[[model]]
+id = "moonshine-base"
+reference = "moonshine:base"
+name = "Moonshine Base (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 77476480
+min_ram_mb = 512
+min_tier = "T0"
+accuracy_tier = "medium"
+speed_tier = "realtime"
+languages = ["en"]
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-base-gguf/blob/124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97/LICENSE"
+download_url = "https://huggingface.co/handy-computer/moonshine-base-gguf/resolve/124f8cf8d3c1c56ad0f6ebc44aaafc0622e62d97/moonshine-base-Q8_0.gguf"
+sha256 = "7f0027dfd857d310b63a85ef57cadf183da712cc374f85a648f8bc18aaa2efc8"
+quantizations = ["q8"]
+
+# ── Transcribe: Moonshine Streaming (MIT English-only, one-shot + streaming) ──
+
+[[model]]
+id = "moonshine-streaming-tiny"
+reference = "moonshine-streaming:tiny"
+default = true
+name = "Moonshine Streaming Tiny (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 50462816
+min_ram_mb = 256
+min_tier = "T0"
+accuracy_tier = "low"
+speed_tier = "realtime"
+languages = ["en"]
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-tiny-gguf/blob/4125c28c22a76494162094ab3566387cd92fb2f5/LICENSE"
+download_url = "https://huggingface.co/handy-computer/moonshine-streaming-tiny-gguf/resolve/4125c28c22a76494162094ab3566387cd92fb2f5/moonshine-streaming-tiny-Q8_0.gguf"
+sha256 = "930e4622ad3a24158b91406c30c977fa6a26b34cb32d6ac3e57cfb23383a869e"
+quantizations = ["q8"]
+
+[[model]]
+id = "moonshine-streaming-small"
+reference = "moonshine-streaming:small"
+name = "Moonshine Streaming Small (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 198506848
+min_ram_mb = 512
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = ["en"]
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-small-gguf/blob/e53f28b0cb90308390c852068b950a1aadd238b0/LICENSE"
+download_url = "https://huggingface.co/handy-computer/moonshine-streaming-small-gguf/resolve/e53f28b0cb90308390c852068b950a1aadd238b0/moonshine-streaming-small-Q8_0.gguf"
+sha256 = "d03670f69629b649085d0f44a63d97668b4119117cc9611a4e4ad94341713dfc"
+quantizations = ["q8"]
+
+[[model]]
+id = "moonshine-streaming-medium"
+reference = "moonshine-streaming:medium"
+name = "Moonshine Streaming Medium (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 295793568
+min_ram_mb = 1024
+min_tier = "T2"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = ["en"]
+license = "MIT"
+license_url = "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/blob/56302cde2ae162d1357a833d91775bcd06e91e1b/LICENSE"
+download_url = "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf"
+sha256 = "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"
+quantizations = ["q8"]
+
+# ── Transcribe: GigaAM (MIT, Russian/English and 21-language Zapformer RNN-T) ──
+
+[[model]]
+id = "gigaam-v4-e2e-rnnt-q4"
+reference = "gigaam:v4-q4"
+name = "GigaAM v4 E2E RNN-T (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 143673344
+min_ram_mb = 512
+min_tier = "T0"
+accuracy_tier = "high"
+speed_tier = "realtime"
+languages = ["ru", "en"]
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-v4/blob/180301a192bb45bc2b2ca122e0d4aab24ffe7a96/LICENSE"
+download_url = "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q4_K_M.gguf"
+sha256 = "69720d3f4f3b9e92babc29afb4c556569095b31c4581a696804dd236d4d26fbc"
+quantizations = ["q4"]
+
+[[model]]
+id = "gigaam-v4-e2e-rnnt"
+reference = "gigaam:v4"
+default = true
+name = "GigaAM v4 E2E RNN-T (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 255076352
+min_ram_mb = 768
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "realtime"
+languages = ["ru", "en"]
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-v4/blob/180301a192bb45bc2b2ca122e0d4aab24ffe7a96/LICENSE"
+download_url = "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf"
+sha256 = "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29"
+quantizations = ["q8"]
+
+[[model]]
+id = "gigaam-multilingual-v2-e2e-rnnt"
+reference = "gigaam:multilingual-v2"
+name = "GigaAM Multilingual v2 E2E RNN-T (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 827548800
+min_ram_mb = 1536
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka",
+    "hy", "ro", "tk", "az", "tg", "de", "it", "nl", "pl", "pt",
+    "tt",
+]
+license = "MIT"
+license_url = "https://huggingface.co/ai-sage/GigaAM-Multilingual-v2/blob/c9d7aee4afe99fcc50064ac3ebab35d7db6fbc36/LICENSE"
+download_url = "https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf/resolve/900498822f139362454a97a487a9e9778ca57b01/gigaam-multilingual-v2-e2e-rnnt-Q8_0.gguf"
+sha256 = "7918692c4479aef98a73df426df7d0487919676880f5ce667d8c484413cfaf03"
+quantizations = ["q8"]
+
+# ── Transcribe: Cohere Transcribe 2 (Apache-2.0, 14 languages) ───────────────
+
+[[model]]
+id = "cohere-transcribe-2.0-nano-q4"
+reference = "cohere:2.0-nano-q4"
+name = "Cohere Transcribe 2.0 Nano (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 334728224
+min_ram_mb = 1024
+min_tier = "T0"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+download_url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+sha256 = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
+quantizations = ["q4"]
+
+[[model]]
+id = "cohere-transcribe-2.0-nano"
+reference = "cohere:2.0-nano"
+default = true
+name = "Cohere Transcribe 2.0 Nano (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 527797280
+min_ram_mb = 1536
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+download_url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf"
+sha256 = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+quantizations = ["q8"]
+
+[[model]]
+id = "cohere-transcribe-2.0-q4"
+reference = "cohere:2.0-q4"
+name = "Cohere Transcribe 2.0 2B (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 1404711296
+min_ram_mb = 2560
+min_tier = "T2"
+accuracy_tier = "excellent"
+speed_tier = "moderate"
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+download_url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q4_K_M.gguf"
+sha256 = "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890"
+quantizations = ["q4"]
+
+[[model]]
+id = "cohere-transcribe-2.0"
+reference = "cohere:2.0"
+name = "Cohere Transcribe 2.0 2B (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 2352361856
+min_ram_mb = 3584
+min_tier = "T2"
+accuracy_tier = "excellent"
+speed_tier = "moderate"
+languages = [
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+    "ja", "ko", "vi", "ar",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+download_url = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf"
+sha256 = "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+quantizations = ["q8"]
+
+# ── Transcribe: Nemotron ASR (OpenMDW-1.1; NVIDIA Open Model License variants excluded) ──
+
+[[model]]
+id = "nemotron-labs-unified-asr-0.6b-q4"
+reference = "nemotron:unified-0.6b-q4"
+name = "Nemotron Labs Unified ASR 0.6B (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 485229440
+min_ram_mb = 1024
+min_tier = "T0"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+    "sl", "es", "sv", "ru", "uk",
+]
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b/blob/023ce907267a09a308a5cb69239447cb3d0c1597/LICENSE.md"
+download_url = "https://huggingface.co/handy-computer/nemotron-labs-unified-asr-0.6b-gguf/resolve/b4e9896606dea32ab54d35ad8751e54864fb1af2/nemotron-labs-unified-asr-0.6b-Q4_K_M.gguf"
+sha256 = "60135c7fea8cfcce6df60da3edfc2de7cd372238b6dc32f8308d1e1b78eb3e21"
+quantizations = ["q4"]
+
+[[model]]
+id = "nemotron-labs-unified-asr-0.6b"
+reference = "nemotron:unified-0.6b"
+default = true
+name = "Nemotron Labs Unified ASR 0.6B (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 740361088
+min_ram_mb = 1536
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de",
+    "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk",
+    "sl", "es", "sv", "ru", "uk",
+]
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b/blob/023ce907267a09a308a5cb69239447cb3d0c1597/LICENSE.md"
+download_url = "https://huggingface.co/handy-computer/nemotron-labs-unified-asr-0.6b-gguf/resolve/b4e9896606dea32ab54d35ad8751e54864fb1af2/nemotron-labs-unified-asr-0.6b-Q8_0.gguf"
+sha256 = "53af479a0b724cf53a4c60931bac1808f5cee6d3c0fe52bbd29a310ad8fd662c"
+quantizations = ["q8"]
+
+[[model]]
+id = "nemotron-3.5-asr-streaming-0.6b-q4"
+reference = "nemotron:3.5-0.6b-q4"
+name = "Nemotron 3.5 ASR Streaming 0.6B (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 495831520
+min_ram_mb = 1024
+min_tier = "T0"
+accuracy_tier = "medium"
+speed_tier = "fast"
+languages = [
+    "en", "es", "fr", "it", "pt", "nl", "de", "tr", "ru", "ar",
+    "hi", "ja", "ko", "vi", "uk", "pl", "sv", "cs", "nb", "da",
+    "bg", "fi", "hr", "sk", "zh", "hu", "ro", "et",
+]
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/blob/53ce288f69326b415aeef030cfcb02a08a8096dd/LICENSE"
+download_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q4_K_M.gguf"
+sha256 = "41c99fa5fb6f3d35f68e79adc3e755eca2232a8d921178bd647b71194792b8fd"
+quantizations = ["q4"]
+
+[[model]]
+id = "nemotron-3.5-asr-streaming-0.6b"
+reference = "nemotron:3.5-0.6b"
+name = "Nemotron 3.5 ASR Streaming 0.6B (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 751094240
+min_ram_mb = 1536
+min_tier = "T1"
+accuracy_tier = "high"
+speed_tier = "fast"
+languages = [
+    "en", "es", "fr", "it", "pt", "nl", "de", "tr", "ru", "ar",
+    "hi", "ja", "ko", "vi", "uk", "pl", "sv", "cs", "nb", "da",
+    "bg", "fi", "hr", "sk", "zh", "hu", "ro", "et",
+]
+license = "OpenMDW-1.1"
+license_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/blob/53ce288f69326b415aeef030cfcb02a08a8096dd/LICENSE"
+download_url = "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"
+sha256 = "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c"
+quantizations = ["q8"]
+
+# ── Transcribe: Voxtral Realtime (Apache-2.0, 13 languages, GPU-preferred) ───
+
+[[model]]
+id = "voxtral-mini-4b-realtime-q4"
+reference = "voxtral-realtime:4b-q4"
+default = true
+name = "Voxtral Mini 4B Realtime 2602 (Q4_K_M)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 2830493984
+min_ram_mb = 4096
+min_vram_mb = 4096
+min_tier = "T2"
+accuracy_tier = "high"
+speed_tier = "moderate"
+languages = [
+    "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl",
+    "ar", "hi", "ko",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/blob/7fd3d424fc558edca2c53808578b0541ef52a81a/LICENSE"
+download_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/7fd3d424fc558edca2c53808578b0541ef52a81a/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf"
+sha256 = "39dc1f65539373a406edea7490505822d77c12edff521744678717eef4da4723"
+quantizations = ["q4"]
+
+[[model]]
+id = "voxtral-mini-4b-realtime"
+reference = "voxtral-realtime:4b"
+name = "Voxtral Mini 4B Realtime 2602 (Q8_0)"
+capability = "transcribe"
+runtime = "transcribe.cpp"
+size_bytes = 4731791648
+min_ram_mb = 6144
+min_vram_mb = 6144
+min_tier = "T3"
+accuracy_tier = "high"
+speed_tier = "moderate"
+languages = [
+    "en", "fr", "es", "de", "ru", "zh", "ja", "it", "pt", "nl",
+    "ar", "hi", "ko",
+]
+license = "Apache-2.0"
+license_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/blob/7fd3d424fc558edca2c53808578b0541ef52a81a/LICENSE"
+download_url = "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/7fd3d424fc558edca2c53808578b0541ef52a81a/Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf"
+sha256 = "6fb22249463c1e7a600d920ad732e2dd0a231510e9db59fb8061d3d1d48d0c67"
+quantizations = ["q8"]
 
 # ── Chat / polish (llama.cpp GGUF, runner planned) ──────────────────────────
 

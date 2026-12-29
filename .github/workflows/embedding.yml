@@ -4,9 +4,12 @@ on:
   push:
     branches:
       - sdk/embedding-alpha
+      - release/alpha-2
+      - main
   pull_request:
     branches:
       - sdk/embedding-alpha
+      - main
 
 permissions:
   contents: read

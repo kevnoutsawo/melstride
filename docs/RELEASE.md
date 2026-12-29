@@ -1,8 +1,46 @@
 # Release checklist: manual alpha
 
-For `kevnoutsawo/melstride`, going from private to public. Planned target:
-`v0.1.0-alpha.1`, Linux x86-64 CPU transcription. Stop at any failed check.
-Record commit, hashes and results.
+## Alpha.2
+
+`v0.1.0-alpha.2` reuses the alpha.1 file names with the new version: Linux x64
+files, a Windows x64 `.zip` and a macOS arm64 `.tar.gz`, all unsigned. The text
+users see is [RELEASE_NOTES.md](../RELEASE_NOTES.md). Stop at any failed check;
+record commit, hashes and results. The steps below stage and verify the files.
+
+- [ ] Set the workspace version to `0.1.0-alpha.2` in `Cargo.toml` and
+      `Cargo.lock`. Packaging reads this version: `scripts/native_package.py`
+      names the archives from it, and `scripts/catalog.py` writes it into the
+      Linux catalog.
+- [ ] Update every place that still pins `v0.1.0-alpha.1`: the `tag` in
+      `scripts/stage_release.sh` (it also builds the runner URLs from it), the
+      `RELEASE_TAG`, `SOURCE_SHA` and asset names in
+      `.github/workflows/native-alpha.yml`, and the artifact name in
+      `.github/workflows/packages.yml`. A stale tag makes the Linux CLI embed
+      alpha.1 download URLs, which would break the on-demand runner install.
+- [ ] Linux x64: stage as in sections 2 and 3 below. Files: `melstride`,
+      `melstride-runner-transcribe`, `melstride-runner-transcribe-x86-64-v3`,
+      `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `backends.json`,
+      `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` on the staged directory.
+- [ ] Windows x64 and macOS arm64: on a native host of each, run
+      `python scripts/native_package.py`, then
+      `python scripts/native_smoke.py dist/<archive>`. Each archive holds one
+      directory with the CLI, the runner, `LICENSE`, `NOTICE` and
+      `THIRD_PARTY_NOTICES.md`, plus a sibling `.sha256` file. The smoke test
+      needs network for the model pull and the sample.
+- [ ] Upload the exact verified bytes. Never replace bytes under a published
+      tag; fix forward with a new version.
+- [ ] Re-read the claims in the notes against [MODELS.md](MODELS.md) and
+      [STREAMING.md](STREAMING.md): 26 transcription variants, 18 experimental,
+      6 of the 18 tried (Linux CPU, one short clip), streaming experimental and
+      Rust only, Voxtral not realtime on the tested CPU.
+
+## Alpha.1 checklist (history)
+
+For `kevnoutsawo/melstride`, going from private to public. Target:
+`v0.1.0-alpha.1`, Linux x86-64 CPU transcription (published earlier). Stop at any failed check.
+Record commit, hashes and results. The sections below are the original alpha.1
+steps, kept unchanged except for this heading; reuse them for alpha.2 with the
+version changed.
 
 ## 1. Review before exposure
 - [ ] Scan all branches, tags and history for secrets, personal data and internal

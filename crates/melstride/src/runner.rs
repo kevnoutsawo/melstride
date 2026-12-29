@@ -1,6 +1,7 @@
 //! Thin capability adapters (`RunnerTranscriber`, `RunnerChat`) built on top of
 //! the shared [`RunnerProcess`] supervisor (docs/RUNNER.md D3/D4/D6, Slice 3).
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,8 +11,8 @@ use melstride_core::capability::{
     ResultStream, Transcribe, TranscribeSession, TranscriptEvent,
 };
 use melstride_core::runner::{
-    ChatDelta, ChatDone, FrameError, MAX_FRAME_LEN, ReadyOk, RunnerError, RunnerErrorKind,
-    RunnerInfo, RunnerRequest, TranscribeOk,
+    ChatDelta, ChatDone, FrameError, MAX_FRAME_LEN, MAX_STREAM_PCM_SAMPLES, ReadyOk, RunnerError,
+    RunnerErrorKind, RunnerInfo, RunnerRequest, TranscribeOk, TranscribeStreamDelta,
 };
 use melstride_core::{AudioBuffer, MelstrideError, Transcription, TranscriptionSegment};
 use melstride_models::ModelInfo;
@@ -19,7 +20,8 @@ use tokio::sync::mpsc;
 
 pub use crate::runner_process::{
     DEFAULT_DEADLINE_BASE, DEFAULT_READY_TIMEOUT, ProcessReply, ProcessStreamEvent, RequestBinary,
-    RunnerProcess, RunnerProcessConfig, read_frame_async, runner_binary_path, write_json_async,
+    RunnerProcess, RunnerProcessConfig, RunnerStream, read_frame_async, runner_binary_path,
+    write_json_async,
 };
 
 /// Executable basename for the `transcribe.cpp` runner subprocess.
@@ -30,6 +32,42 @@ pub const LLAMA_RUNNER_BIN: &str = "melstride-runner-llama";
 
 /// Default per-token / prefill progress deadline for local GGUF chat on CPU.
 const CHAT_DEFAULT_STEP_DEADLINE: Duration = Duration::from_secs(30);
+
+const STREAM_SAMPLE_RATE: f32 = 16_000.0;
+
+/// Bounded per-frame PCM slice size sent in each `stream_feed` frame (1.0 s =
+/// 64 KiB, matching Linux's default pipe buffer and <= [`MAX_STREAM_PCM_SAMPLES`]).
+const STREAM_FEED_CHUNK_SAMPLES: usize = 16_000;
+
+/// Maximum unacknowledged `stream_feed` frames in flight on the wire at once.
+const MAX_INFLIGHT_STREAM_FEEDS: usize = 4;
+
+/// Bounded input audio chunk channel capacity for [`TranscribeSession::audio`].
+const STREAM_AUDIO_CHANNEL_CAP: usize = 16;
+
+/// Bounded output event channel capacity for [`TranscribeSession::events`].
+const STREAM_EVENTS_CHANNEL_CAP: usize = 64;
+
+/// Default time a native stream may sit with no audio from the caller (and no
+/// feed in flight) before it is cancelled so it stops pinning the runner.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Extra deadline granted per second of audio still buffered inside the model
+/// (the model may need that long to flush it on a feed or on finalize).
+const STREAM_BUFFERED_DEADLINE_FACTOR: f32 = 2.0;
+
+/// Upper bound on the buffered-audio allowance, so a lying or wedged runner
+/// still hits a finite deadline.
+const STREAM_BUFFERED_DEADLINE_CAP: Duration = Duration::from_secs(120);
+
+/// Deadline for one feed (`audio_secs` = chunk length) or for finalize
+/// (`audio_secs` = 0): `base + audio_secs + min(buffered * factor, cap)`.
+/// `base` stays the floor, so small test overrides keep their meaning.
+fn stream_step_budget(base: Duration, audio_secs: f32, buffered_secs: f32) -> Duration {
+    let extra = (buffered_secs * STREAM_BUFFERED_DEADLINE_FACTOR)
+        .clamp(0.0, STREAM_BUFFERED_DEADLINE_CAP.as_secs_f32());
+    base + Duration::from_secs_f32(audio_secs.max(0.0)) + Duration::from_secs_f32(extra)
+}
 
 /// Options controlling how `melstride` locates, spawns, and supervises a
 /// transcription runner subprocess.
@@ -48,6 +86,9 @@ pub struct RunnerSpawnOptions {
     pub deadline_base: Duration,
     /// Startup handshake timeout (default 60 s).
     pub ready_timeout: Duration,
+    /// Native streaming sessions idle (no audio, nothing in flight) for this
+    /// long are cancelled with `RunnerTimeout` (default 30 s).
+    pub stream_idle_timeout: Duration,
     /// Extra CLI arguments appended after standard flags (used by tests for `--fake*`).
     pub extra_args: Vec<String>,
 }
@@ -61,6 +102,7 @@ impl Default for RunnerSpawnOptions {
             backend: "auto".to_string(),
             deadline_base: DEFAULT_DEADLINE_BASE,
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             extra_args: Vec::new(),
         }
     }
@@ -173,6 +215,7 @@ pub struct RunnerTranscriber {
     descriptor: ProviderDescriptor,
     process: RunnerProcess,
     default_language: Option<String>,
+    stream_idle_timeout: Duration,
 }
 
 impl RunnerTranscriber {
@@ -215,7 +258,7 @@ impl RunnerTranscriber {
         let descriptor = ProviderDescriptor {
             id: info.reference.clone(),
             capabilities: vec![Capability::Transcribe],
-            streaming: false,
+            streaming: process.ready_info().supports_streaming,
             local: true,
             cost_hint: CostHint::Free,
         };
@@ -224,7 +267,51 @@ impl RunnerTranscriber {
             descriptor,
             process,
             default_language,
+            stream_idle_timeout: opts.stream_idle_timeout,
         })
+    }
+
+    /// Open a streaming transcription session with an optional per-session
+    /// language override (`None` uses the transcriber's configured default).
+    ///
+    /// Uses native streaming IPC (`stream_begin` / bounded `stream_feed` /
+    /// `stream_finalize`) when the runner advertises `supports_streaming: true`,
+    /// and transparently falls back to buffered offline `transcribe` for old
+    /// runners and offline-only models.
+    ///
+    /// A runner computes one native stream at a time; other sessions and
+    /// offline requests wait behind it. To keep a stalled caller from pinning
+    /// the runner, a native session that receives no audio for
+    /// [`RunnerSpawnOptions::stream_idle_timeout`] (and has nothing in flight)
+    /// is cancelled with `RunnerTimeout`. Must be called inside a Tokio runtime.
+    pub fn start_session_with_language(&self, language: Option<String>) -> TranscribeSession {
+        const _: () = assert!(STREAM_FEED_CHUNK_SAMPLES <= MAX_STREAM_PCM_SAMPLES);
+        let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>(STREAM_AUDIO_CHANNEL_CAP);
+        let (events_tx, events_rx) = mpsc::channel(STREAM_EVENTS_CHANNEL_CAP);
+        let process = self.process.clone();
+        let default_language = self.default_language.clone();
+        if self.process.ready_info().supports_streaming {
+            tokio::spawn(run_native_stream_session(
+                process,
+                default_language,
+                language,
+                self.stream_idle_timeout,
+                audio_rx,
+                events_tx,
+            ));
+        } else {
+            tokio::spawn(run_offline_stream_session(
+                process,
+                default_language,
+                language,
+                audio_rx,
+                events_tx,
+            ));
+        }
+        TranscribeSession {
+            audio: audio_tx,
+            events: events_rx,
+        }
     }
 
     /// `false` once the runner subprocess has exited or been killed.
@@ -271,30 +358,527 @@ impl Transcribe for RunnerTranscriber {
     }
 
     fn start_session(&self) -> TranscribeSession {
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<f32>>(64);
-        let (events_tx, events_rx) = mpsc::channel(1);
-        let process = self.process.clone();
-        let default_language = self.default_language.clone();
-        tokio::spawn(async move {
-            let mut samples = Vec::new();
-            while let Some(chunk) = audio_rx.recv().await {
-                samples.extend(chunk);
+        self.start_session_with_language(None)
+    }
+}
+
+async fn emit_final_segments(
+    events_tx: &mpsc::Sender<Result<TranscriptEvent, MelstrideError>>,
+    segments: Vec<TranscriptionSegment>,
+    text: String,
+    duration_s: f32,
+) {
+    let to_emit = if !segments.is_empty() {
+        segments
+    } else {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![TranscriptionSegment {
+                start: 0.0,
+                end: duration_s,
+                text: trimmed.to_string(),
+            }]
+        }
+    };
+    for seg in to_emit {
+        let send_fut = events_tx.send(Ok(TranscriptEvent::Final(seg)));
+        tokio::select! {
+            biased;
+            _ = events_tx.closed() => return,
+            res = send_fut => {
+                if res.is_err() {
+                    return;
+                }
             }
-            let event =
-                transcribe_on_process(process, default_language, AudioBuffer::new(samples), None)
-                    .await
-                    .map(|t| {
-                        TranscriptEvent::Final(TranscriptionSegment {
-                            start: 0.0,
-                            end: t.audio_duration_secs,
-                            text: t.text,
-                        })
-                    });
-            let _ = events_tx.send(event).await;
-        });
-        TranscribeSession {
-            audio: audio_tx,
-            events: events_rx,
+        }
+    }
+}
+
+async fn run_offline_stream_session(
+    process: RunnerProcess,
+    default_language: Option<String>,
+    requested_language: Option<String>,
+    mut audio_rx: mpsc::Receiver<Vec<f32>>,
+    events_tx: mpsc::Sender<Result<TranscriptEvent, MelstrideError>>,
+) {
+    let mut samples = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = events_tx.closed() => return,
+            chunk = audio_rx.recv() => chunk,
+        };
+        match chunk {
+            Some(c) => {
+                if let Err(err) =
+                    check_audio_frame_size(samples.len().saturating_add(c.len()), 16_000)
+                {
+                    let _ = events_tx.send(Err(err)).await;
+                    return;
+                }
+                samples.extend(c);
+            }
+            None => break,
+        }
+    }
+    let result = tokio::select! {
+        biased;
+        _ = events_tx.closed() => return,
+        res = transcribe_on_process(
+            process,
+            default_language,
+            AudioBuffer::new(samples),
+            requested_language,
+        ) => res,
+    };
+    match result {
+        Ok(t) => emit_final_segments(&events_tx, t.segments, t.text, t.audio_duration_secs).await,
+        Err(err) => {
+            let _ = events_tx.send(Err(err)).await;
+        }
+    }
+}
+
+enum StreamControl {
+    Continue,
+    Finish,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_native_stream_event(
+    ev: Result<ProcessStreamEvent, MelstrideError>,
+    stream: &mut RunnerStream,
+    inflight_durations: &mut VecDeque<f32>,
+    finalized: bool,
+    deadline_base: Duration,
+    step_deadline: &mut Option<(tokio::time::Instant, Duration)>,
+    buffered_secs: &mut f32,
+    last_partial: &mut Option<String>,
+    pending_partial: &mut Option<String>,
+    events_tx: &mpsc::Sender<Result<TranscriptEvent, MelstrideError>>,
+) -> StreamControl {
+    match ev {
+        Ok(ProcessStreamEvent::Delta(payload)) => {
+            match serde_json::from_slice::<TranscribeStreamDelta>(&payload) {
+                Ok(TranscribeStreamDelta::Update(upd)) => {
+                    if inflight_durations.pop_front().is_none() {
+                        let msg =
+                            "runner protocol error (unexpected stream update with no feed in flight)"
+                                .to_string();
+                        stream.fail_protocol(msg.clone()).await;
+                        let _ = events_tx
+                            .send(Err(MelstrideError::RunnerCrashed(msg)))
+                            .await;
+                        return StreamControl::Finish;
+                    }
+                    *buffered_secs = upd.buffered_ms.max(0) as f32 / 1000.0;
+                    *step_deadline = if let Some(&next_secs) = inflight_durations.front() {
+                        let dur = stream_step_budget(deadline_base, next_secs, *buffered_secs);
+                        Some((tokio::time::Instant::now() + dur, dur))
+                    } else if finalized {
+                        // Finalize flushes whatever is still buffered in the model.
+                        let dur = stream_step_budget(deadline_base, 0.0, *buffered_secs);
+                        Some((tokio::time::Instant::now() + dur, dur))
+                    } else {
+                        None
+                    };
+                    if upd.result_changed || upd.committed_changed || upd.tentative_changed {
+                        let display = upd.display_text();
+                        let trimmed = display.trim();
+                        if !trimmed.is_empty() && last_partial.as_deref() != Some(trimmed) {
+                            *last_partial = Some(trimmed.to_string());
+                            if pending_partial.is_some() {
+                                *pending_partial = Some(trimmed.to_string());
+                                match events_tx.try_reserve() {
+                                    Ok(permit) => {
+                                        if let Some(p) = pending_partial.take() {
+                                            permit.send(Ok(TranscriptEvent::Partial(p)));
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        return StreamControl::Finish;
+                                    }
+                                }
+                            } else {
+                                match events_tx
+                                    .try_send(Ok(TranscriptEvent::Partial(trimmed.to_string())))
+                                {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(Ok(
+                                        TranscriptEvent::Partial(p),
+                                    ))) => {
+                                        *pending_partial = Some(p);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        return StreamControl::Finish;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    StreamControl::Continue
+                }
+                Ok(TranscribeStreamDelta::Started) => {
+                    let msg = "runner protocol error (duplicate stream started frame)".to_string();
+                    stream.fail_protocol(msg.clone()).await;
+                    let _ = events_tx
+                        .send(Err(MelstrideError::RunnerCrashed(msg)))
+                        .await;
+                    StreamControl::Finish
+                }
+                Err(e) => {
+                    let msg = format!("runner protocol error (invalid stream update JSON: {e})");
+                    stream.fail_protocol(msg.clone()).await;
+                    let _ = events_tx
+                        .send(Err(MelstrideError::RunnerCrashed(msg)))
+                        .await;
+                    StreamControl::Finish
+                }
+            }
+        }
+        Ok(ProcessStreamEvent::Done(payload)) => {
+            if !finalized {
+                let msg = "runner protocol error (stream done received before stream_finalize)"
+                    .to_string();
+                stream.fail_protocol(msg.clone()).await;
+                let _ = events_tx
+                    .send(Err(MelstrideError::RunnerCrashed(msg)))
+                    .await;
+                return StreamControl::Finish;
+            }
+            match serde_json::from_slice::<TranscribeOk>(&payload) {
+                Ok(output) => {
+                    *pending_partial = None;
+                    emit_final_segments(events_tx, output.segments, output.text, output.duration_s)
+                        .await;
+                }
+                Err(e) => {
+                    let msg = format!("runner protocol error (invalid stream done JSON: {e})");
+                    stream.fail_protocol(msg.clone()).await;
+                    let _ = events_tx
+                        .send(Err(MelstrideError::RunnerCrashed(msg)))
+                        .await;
+                }
+            }
+            StreamControl::Finish
+        }
+        Ok(ProcessStreamEvent::Err(error)) => {
+            let _ = events_tx.send(Err(map_runner_error(error))).await;
+            StreamControl::Finish
+        }
+        Err(err) => {
+            let _ = events_tx.send(Err(err)).await;
+            StreamControl::Finish
+        }
+    }
+}
+
+async fn run_native_stream_session(
+    process: RunnerProcess,
+    default_language: Option<String>,
+    requested_language: Option<String>,
+    idle_timeout: Duration,
+    mut audio_rx: mpsc::Receiver<Vec<f32>>,
+    events_tx: mpsc::Sender<Result<TranscriptEvent, MelstrideError>>,
+) {
+    let lang = effective_language(
+        process.ready_info(),
+        default_language.as_deref(),
+        requested_language,
+    );
+    let open_res = tokio::select! {
+        biased;
+        _ = events_tx.closed() => return,
+        res = process.open_stream(move |id| {
+            serde_json::to_vec(&RunnerRequest::StreamBegin { id, language: lang })
+                .map_err(FrameError::from)
+        }) => res,
+    };
+    let mut stream = match open_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = events_tx.send(Err(err)).await;
+            return;
+        }
+    };
+
+    let start_deadline = stream.deadline_base();
+    let start_res = tokio::select! {
+        biased;
+        _ = events_tx.closed() => return,
+        res = tokio::time::timeout(start_deadline, stream.recv()) => res,
+    };
+    let start_event = match start_res {
+        Ok(ev) => ev,
+        Err(_elapsed) => stream.timeout_cleanup(start_deadline).await,
+    };
+    match start_event {
+        Ok(ProcessStreamEvent::Delta(payload)) => {
+            match serde_json::from_slice::<TranscribeStreamDelta>(&payload) {
+                Ok(TranscribeStreamDelta::Started) => {}
+                Ok(TranscribeStreamDelta::Update(_)) => {
+                    let msg =
+                        "runner protocol error (stream update received before started)".to_string();
+                    stream.fail_protocol(msg.clone()).await;
+                    let _ = events_tx
+                        .send(Err(MelstrideError::RunnerCrashed(msg)))
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!("runner protocol error (invalid stream start JSON: {e})");
+                    stream.fail_protocol(msg.clone()).await;
+                    let _ = events_tx
+                        .send(Err(MelstrideError::RunnerCrashed(msg)))
+                        .await;
+                    return;
+                }
+            }
+        }
+        Ok(ProcessStreamEvent::Done(_)) => {
+            let msg = "runner protocol error (stream done received before started)".to_string();
+            stream.fail_protocol(msg.clone()).await;
+            let _ = events_tx
+                .send(Err(MelstrideError::RunnerCrashed(msg)))
+                .await;
+            return;
+        }
+        Ok(ProcessStreamEvent::Err(error)) => {
+            let _ = events_tx.send(Err(map_runner_error(error))).await;
+            return;
+        }
+        Err(err) => {
+            let _ = events_tx.send(Err(err)).await;
+            return;
+        }
+    }
+
+    let deadline_base = stream.deadline_base();
+    let mut inflight_durations: VecDeque<f32> = VecDeque::with_capacity(MAX_INFLIGHT_STREAM_FEEDS);
+    let mut pending_chunk: Option<(Vec<f32>, usize)> = None;
+    let mut input_closed = false;
+    let mut finalized = false;
+    let mut step_deadline: Option<(tokio::time::Instant, Duration)> = None;
+    let mut buffered_secs = 0.0f32;
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
+    let mut last_partial: Option<String> = None;
+    let mut pending_partial: Option<String> = None;
+
+    loop {
+        if events_tx.is_closed() {
+            return;
+        }
+
+        // Idle = waiting only on the caller: nothing in flight, queued, or
+        // closing. Armed on the first idle pass, cleared by any busy pass or
+        // by audio, so runner-side work never counts toward the idle limit.
+        if !inflight_durations.is_empty() || pending_chunk.is_some() || input_closed || finalized {
+            idle_deadline = None;
+        } else if idle_deadline.is_none() {
+            idle_deadline = Some(tokio::time::Instant::now() + idle_timeout);
+        }
+
+        while let Some(ev) = stream.try_recv() {
+            if matches!(
+                handle_native_stream_event(
+                    ev,
+                    &mut stream,
+                    &mut inflight_durations,
+                    finalized,
+                    deadline_base,
+                    &mut step_deadline,
+                    &mut buffered_secs,
+                    &mut last_partial,
+                    &mut pending_partial,
+                    &events_tx,
+                )
+                .await,
+                StreamControl::Finish
+            ) {
+                return;
+            }
+        }
+
+        if let Some((at, dur)) = step_deadline
+            && tokio::time::Instant::now() >= at
+        {
+            let term = stream.timeout_cleanup(dur).await;
+            let _ = handle_native_stream_event(
+                term,
+                &mut stream,
+                &mut inflight_durations,
+                finalized,
+                deadline_base,
+                &mut step_deadline,
+                &mut buffered_secs,
+                &mut last_partial,
+                &mut pending_partial,
+                &events_tx,
+            )
+            .await;
+            return;
+        }
+
+        if !finalized && inflight_durations.len() < MAX_INFLIGHT_STREAM_FEEDS {
+            if let Some((buf, offset)) = pending_chunk.take() {
+                let end = (offset + STREAM_FEED_CHUNK_SAMPLES).min(buf.len());
+                let slice = if offset == 0 && end == buf.len() {
+                    buf
+                } else {
+                    let sub = buf[offset..end].to_vec();
+                    if end < buf.len() {
+                        pending_chunk = Some((buf, end));
+                    }
+                    sub
+                };
+                let chunk_secs = slice.len() as f32 / STREAM_SAMPLE_RATE;
+                let send_res = tokio::select! {
+                    biased;
+                    _ = events_tx.closed() => return,
+                    res = stream.send_frame(
+                        |id| {
+                            serde_json::to_vec(&RunnerRequest::StreamFeed { id })
+                                .map_err(FrameError::from)
+                        },
+                        Some(RequestBinary::Pcm(slice)),
+                    ) => res,
+                };
+                if let Err(err) = send_res {
+                    let _ = events_tx.send(Err(err)).await;
+                    return;
+                }
+                let was_idle = inflight_durations.is_empty();
+                inflight_durations.push_back(chunk_secs);
+                if was_idle {
+                    let dur = stream_step_budget(deadline_base, chunk_secs, buffered_secs);
+                    step_deadline = Some((tokio::time::Instant::now() + dur, dur));
+                }
+                continue;
+            }
+
+            if input_closed {
+                let send_res = tokio::select! {
+                    biased;
+                    _ = events_tx.closed() => return,
+                    res = stream.send_frame(
+                        |id| {
+                            serde_json::to_vec(&RunnerRequest::StreamFinalize { id })
+                                .map_err(FrameError::from)
+                        },
+                        None,
+                    ) => res,
+                };
+                if let Err(err) = send_res {
+                    let _ = events_tx.send(Err(err)).await;
+                    return;
+                }
+                finalized = true;
+                if step_deadline.is_none() {
+                    let dur = stream_step_budget(deadline_base, 0.0, buffered_secs);
+                    step_deadline = Some((tokio::time::Instant::now() + dur, dur));
+                }
+                continue;
+            }
+        }
+
+        let can_read_audio = !input_closed
+            && pending_chunk.is_none()
+            && inflight_durations.len() < MAX_INFLIGHT_STREAM_FEEDS;
+        let has_pending_partial = pending_partial.is_some();
+
+        let sleep_fut = async {
+            match step_deadline {
+                Some((at, _)) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let idle_fut = async {
+            match idle_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = events_tx.closed() => return,
+            ev = stream.recv() => {
+                if matches!(
+                    handle_native_stream_event(
+                        ev,
+                        &mut stream,
+                        &mut inflight_durations,
+                        finalized,
+                        deadline_base,
+                        &mut step_deadline,
+                        &mut buffered_secs,
+                        &mut last_partial,
+                        &mut pending_partial,
+                        &events_tx,
+                    )
+                    .await,
+                    StreamControl::Finish
+                ) {
+                    return;
+                }
+            }
+            _ = sleep_fut => {
+                if let Some((_, dur)) = step_deadline {
+                    let term = stream.timeout_cleanup(dur).await;
+                    let _ = handle_native_stream_event(
+                        term,
+                        &mut stream,
+                        &mut inflight_durations,
+                        finalized,
+                        deadline_base,
+                        &mut step_deadline,
+                        &mut buffered_secs,
+                        &mut last_partial,
+                        &mut pending_partial,
+                        &events_tx,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            permit = events_tx.reserve(), if has_pending_partial => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(p) = pending_partial.take() {
+                            permit.send(Ok(TranscriptEvent::Partial(p)));
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            chunk = audio_rx.recv(), if can_read_audio => {
+                match chunk {
+                    Some(samples) if samples.is_empty() => {}
+                    Some(samples) => {
+                        idle_deadline = None;
+                        pending_chunk = Some((samples, 0));
+                    }
+                    None => {
+                        input_closed = true;
+                    }
+                }
+            }
+            // Last in the biased order: audio or a runner event that is ready
+            // at the same instant wins over the idle cancel.
+            _ = idle_fut => {
+                // Drop first: `RunnerStream::drop` sends `cancel`, freeing the
+                // compute thread even if the consumer never drains `events`.
+                drop(stream);
+                let err = MelstrideError::RunnerTimeout(format!(
+                    "stream idle: no audio received for {idle_timeout:?}"
+                ));
+                let _ = tokio::time::timeout(deadline_base, events_tx.send(Err(err))).await;
+                return;
+            }
         }
     }
 }
@@ -487,6 +1071,36 @@ mod tests {
             }
             other => panic!("expected MelstrideError::InvalidInput, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_step_budget_is_duration_aware_bounded_and_keeps_small_bases() {
+        let base = Duration::from_millis(150);
+        // Nothing buffered: exactly the legacy `base + audio` budget.
+        assert_eq!(stream_step_budget(base, 0.0, 0.0), base);
+        assert_eq!(
+            stream_step_budget(base, 1.0, 0.0),
+            base + Duration::from_secs(1)
+        );
+        // Buffered audio extends the budget by `factor` seconds per second.
+        assert_eq!(
+            stream_step_budget(base, 0.0, 5.0),
+            base + Duration::from_secs(10)
+        );
+        // Bounded: an absurd buffered_ms cannot push past the cap.
+        assert_eq!(
+            stream_step_budget(base, 0.0, 1.0e9),
+            base + STREAM_BUFFERED_DEADLINE_CAP
+        );
+        // Negative inputs (bad runner data) never shrink below the floor.
+        assert_eq!(stream_step_budget(base, -3.0, -3.0), base);
+    }
+
+    #[test]
+    fn spawn_options_default_idle_timeout_is_bounded_and_nonzero() {
+        let opts = RunnerSpawnOptions::default();
+        assert_eq!(opts.stream_idle_timeout, DEFAULT_STREAM_IDLE_TIMEOUT);
+        assert!(opts.stream_idle_timeout > Duration::ZERO);
     }
 
     #[test]

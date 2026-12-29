@@ -4,7 +4,7 @@
 # The CLI is built last because it embeds the size and SHA-256 of both runners.
 set -euo pipefail
 
-tag=v0.1.0-alpha.1
+tag=v0.1.0-alpha.2
 base_url=https://github.com/kevnoutsawo/melstride/releases/download/$tag
 max_glibc=2.35
 

@@ -168,6 +168,7 @@ fn start(model: &Path, runtime: &Path) -> Result<(Engine, ReadyOk), String> {
         threads: 1,
         languages: Vec::new(),
         can_force_language: false,
+        supports_streaming: false,
         load_ms,
         warmup_ms,
         rss_mb: rss_mb(),

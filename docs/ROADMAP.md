@@ -8,13 +8,26 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
 
 ## Current milestone — Phase 5 public developer alpha
 
-Freeze feature development for `v0.1.0-alpha.1`. The first packaged target
-is Linux x86-64 CPU transcription with Whisper and Parakeet. Keep source
-private during preparation. Review the final release candidate before
-changing visibility. Publish only after approval.
+`v0.1.0-alpha.2` provides unsigned CPU builds for Linux x64, Windows x64 and
+macOS arm64 with Whisper and Parakeet transcription. Compared with
+`v0.1.0-alpha.1`, which has the same file names, it adds 18 experimental
+transcription entries (26 variants in total, only 6 of the 18 tried, on one
+Linux CPU) and an experimental Rust streaming API; the CLI stays offline
+(whole-file). The source builds on all three platforms. See
+[RELEASE_NOTES.md](../RELEASE_NOTES.md) for install steps and checks. The
+original alpha.1 checklist below is kept as history.
 
 Follow the [release checklist](RELEASE.md). The source build and the
 published package have separate verification steps.
+
+Open work after alpha.2:
+
+- [ ] Run the 12 untried experimental entries, or keep them labelled untried.
+  They are explicit opt-in through `melstride ls`.
+  [MODELS.md](MODELS.md) is the status list.
+
+Alpha.1 checklist, kept as history (unchecked items were not closed in this
+file):
 
 - [x] Scan all 12 commits through `c297373` and the 21 historical workflow
   logs for secrets. The only history match was a catalog key variable.
@@ -84,6 +97,10 @@ offline use, manual overrides and lazy loading.
   on repeatable hardware before changing defaults.
 - [ ] Test both packages across supported CPUs, including a physical CPU
   without AVX2. Add accelerator variants after device and driver validation.
+- [ ] Deferred, nonblocking: Voxtral Realtime Q4 optimization. See
+  [STREAMING.md](STREAMING.md) for the CPU default timeout. Compare CPU and
+  GPU latency, throughput, accuracy and memory before changing defaults.
+  Make no realtime claim.
 
 ## Phase 4 requirement — minimal installation and on-demand backends
 
@@ -129,7 +146,7 @@ These improvements do not block the first release.
 9. Server quotas, rate limits, provider usage, metering, accelerator packs,
    auto-tuning and Melstride Cloud. Separate reported charges from estimates.
 
-The SDK and hosted products are planned. No hosted billing is active.
+Hosted products are not available. No hosted billing is active.
 
 ## Hardware tiers
 
@@ -140,11 +157,15 @@ in `crates/melstride-models/manifest.toml`); below it the model is shown as "slo
 
 | Tier | Requirement | Example machine | Models with this `min_tier` |
 |---|---|---|---|
-| T0 | Below T1: < 8 GB RAM, < 4 physical cores, or no AVX2/NEON | Pre-2014 laptop, Raspberry Pi 4 (4 GB) | `whisper:tiny`, `whisper:base`, `qwen2.5:0.5b` |
-| T1 | >= 8 GB RAM, >= 4 physical cores, AVX2 or NEON; no usable GPU | i7-1255U laptop, 16 GB, iGPU only | `whisper:small`, `llama3.2:1b`, `gemma2:2b` |
-| T2 | T1 + >= 4 GB dedicated VRAM, or >= 16 GB unified memory | GTX 1650 (4 GB), M1 16 GB | `whisper:medium`, `whisper:large-v3-turbo`, `llama3.2:3b`, `phi3:mini` |
-| T3 | T1 + >= 8 GB VRAM, or >= 32 GB unified | RTX 3060/4060, M2 Pro 32 GB | `whisper:large-v3` |
+| T0 | Below T1: < 8 GB RAM, < 4 physical cores, or no AVX2/NEON | Pre-2014 laptop, Raspberry Pi 4 (4 GB) | `whisper:tiny`, `whisper:base`, `parakeet:0.6b-v3-q4`, `moonshine:tiny`, `moonshine:base`, `moonshine-streaming:tiny`, `gigaam:v4-q4`, `cohere:2.0-nano-q4`, `nemotron:unified-0.6b-q4`, `nemotron:3.5-0.6b-q4`, `qwen2.5:0.5b` |
+| T1 | >= 8 GB RAM, >= 4 physical cores, AVX2 or NEON; no usable GPU | i7-1255U laptop, 16 GB, iGPU only | `whisper:small`, `parakeet:0.6b-v3`, `moonshine-streaming:small`, `gigaam:v4`, `gigaam:multilingual-v2`, `cohere:2.0-nano`, `nemotron:unified-0.6b`, `nemotron:3.5-0.6b`, `llama3.2:1b`, `gemma2:2b` |
+| T2 | T1 + >= 4 GB dedicated VRAM, or >= 16 GB unified memory | GTX 1650 (4 GB), M1 16 GB | `whisper:medium`, `whisper:large-v3-turbo`, `moonshine-streaming:medium`, `cohere:2.0-q4`, `cohere:2.0`, `voxtral-realtime:4b-q4`, `llama3.2:3b`, `phi3:mini` |
+| T3 | T1 + >= 8 GB VRAM, or >= 32 GB unified | RTX 3060/4060, M2 Pro 32 GB | `whisper:large-v3`, `voxtral-realtime:4b` |
 | T4 | T1 + >= 16 GB VRAM, or >= 64 GB unified | RTX 4080/4090, M3 Max 64 GB | none yet (larger chat models, Phase 4+) |
+
+The `min_tier` of the 18 experimental entries (Moonshine, GigaAM, Cohere,
+Nemotron, Voxtral) is an unmeasured estimate. `voxtral-realtime:4b-q4` ran on
+the T1 test CPU but was not realtime there; see [STREAMING.md](STREAMING.md).
 
 Unified memory counts at a quarter of total RAM so 16/32/64 GB line up with
 the 4/8/16 GB VRAM steps (the OS and apps share that pool). Thresholds carry
