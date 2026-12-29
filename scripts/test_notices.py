@@ -38,6 +38,13 @@ class NoticesTest(unittest.TestCase):
         self.assertNotIn("license.rs", output)
         self.assertNotIn(str(self.root), output)
 
+    def test_render_names_target(self):
+        (self.root / "license").write_text("text")
+        for target in notices.OS_NAMES:
+            output = notices.render([self.package()], [], "rustc 1", "hash", target)
+            self.assertIn(f"For the {target} CPU", output)
+        self.assertIn(f"For the {notices.TARGET} CPU", notices.render([self.package()], [], "r", "h"))
+
     def test_missing_text_or_moved_excerpt_fails(self):
         for name in ("demo", "transcribe-cpp-sys"):
             with self.subTest(name=name), self.assertRaises(SystemExit):

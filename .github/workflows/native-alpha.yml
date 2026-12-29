@@ -1,0 +1,155 @@
+name: native-alpha
+
+on:
+  push:
+    branches:
+      - release/native-alpha
+      - release/verify-native-alpha
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v0.1.0-alpha.1
+  SOURCE_SHA: b357b98766923d439749e1ace941a456f36be284
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/release/native-alpha'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    steps:
+      # Before any checkout: stop CRLF conversion so hooks/scripts keep LF bytes.
+      - name: Disable git autocrlf
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout release source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+
+      - name: Checkout packaging scripts (current branch)
+        uses: actions/checkout@v6
+        with:
+          path: packaging
+          persist-credentials: false
+
+      - name: Verify source commit
+        shell: bash
+        working-directory: source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git config core.autocrlf   # must print false
+          test "$(git config core.autocrlf)" = "false"
+
+      - name: Copy packaging scripts into source
+        shell: bash
+        run: |
+          mkdir -p source/scripts
+          cp packaging/scripts/native_package.py packaging/scripts/native_smoke.py packaging/scripts/notices.py source/scripts/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust stable
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rust-docs
+
+      - name: Assert native architecture
+        shell: bash
+        run: |
+          python - <<'PY'
+          import platform, sys
+          want = {"win32": "AMD64", "darwin": "arm64"}[sys.platform]
+          got = platform.machine()
+          assert got == want, f"expected {want}, got {got}"
+          PY
+          rustc -vV
+
+      - name: Package
+        shell: bash
+        working-directory: source
+        run: python scripts/native_package.py
+
+      - name: Smoke test
+        shell: bash
+        working-directory: source
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys
+          a = glob.glob("dist/*.tar.gz") + glob.glob("dist/*.zip")
+          assert len(a) == 1, a
+          subprocess.check_call([sys.executable, "scripts/native_smoke.py", a[0]])
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.os }}
+          path: source/dist
+          if-no-files-found: error
+
+  verify:
+    if: github.ref == 'refs/heads/release/verify-native-alpha'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            asset: melstride-v0.1.0-alpha.1-windows-x86_64.zip
+          - os: macos-15
+            asset: melstride-v0.1.0-alpha.1-macos-arm64.tar.gz
+    steps:
+      - name: Checkout packaging scripts (current branch)
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download public release asset (unauthenticated)
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          base="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          curl -fsSL --retry 3 -o "dist/${ASSET}" "${base}/${ASSET}"
+          curl -fsSL --retry 3 -o "dist/${ASSET}.sha256" "${base}/${ASSET}.sha256"
+
+      - name: Verify checksum
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          python - <<'PY'
+          import hashlib, os
+          p = "dist/" + os.environ["ASSET"]
+          want = open(p + ".sha256").read().split()[0].lower()
+          got = hashlib.sha256(open(p, "rb").read()).hexdigest()
+          assert got == want, f"sha256 mismatch: {got} != {want}"
+          PY
+
+      - name: Smoke test
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: python scripts/native_smoke.py "dist/${ASSET}"
