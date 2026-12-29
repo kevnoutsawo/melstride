@@ -22,9 +22,12 @@ cargo build --locked --release -p melstride-runner-llama --features llama-cpp
 cargo build --locked --release -p melstride-runner-onnx --features onnx
 ```
 
-The CLI reads package locations, sizes and SHA-256 digests compiled into the
-engine from [backends.json](../crates/melstride/backends.json). This preview
-has no published runner packages yet. Source builds work today.
+The [Linux alpha CLI](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)
+embeds a catalog for the baseline and x86-64-v3 transcription runners.
+The first pull selects one for your CPU and verifies its SHA-256. The
+[source catalog](../crates/melstride/backends.json) is empty by default.
+Source users must build a runner or provide a catalog. The alpha does
+not include the llama.cpp or ONNX runners.
 
 To override the embedded list, set `MELSTRIDE_BACKEND_CATALOG` to the absolute path
 of a trusted local JSON file. Treat this file as executable code. It authorizes

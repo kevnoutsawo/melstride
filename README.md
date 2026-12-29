@@ -1,74 +1,100 @@
-# ![Melstride — Local-first audio inference](docs/assets/melstride.svg)
+# ![Melstride — Local-first audio inference](docs/assets/Header.png)
 
-**Melstride** is a local-first audio inference engine. Use it from the command
-line, from Rust, or through an OpenAI-compatible HTTP endpoint. The planned
-first release target is `v0.1.0-alpha.1`: Whisper and Parakeet transcription on
-Linux x86-64 CPUs.
+Transcribe a WAV file on your CPU with Whisper or Parakeet. Use the CLI for one
+recording, keep a model warm behind a local HTTP endpoint, or embed the engine
+in Rust. After the first download, local transcription works offline.
 
-[Quickstart](docs/QUICKSTART.md) · [Agent prompt](#integrate-with-a-coding-agent) · [Rust](#rust-library) · [HTTP](#local-http) · [API reference](docs/API.md) · [Roadmap](docs/ROADMAP.md)
+**[Download v0.1.0-alpha.1](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)** · [Quickstart](docs/QUICKSTART.md) · [Coding agent](#integrate-with-a-coding-agent) · [HTTP API](docs/API.md) · [Rust](docs/QUICKSTART.md#rust-sdk) · [Roadmap](docs/ROADMAP.md)
 
-## Platform status
+## Get your first transcript
 
-- **Linux x86-64 CPU:** first packaged target. No packages are published yet.
-- **macOS and Windows:** CI is configured to build and test the workspace.
-  Packaged distributions and real-model inference are not yet validated.
-
-## Quick start
-
-Build from source. You need a current stable Rust toolchain, CMake, a C++
-compiler, pkg-config, Clang with libclang, and Python 3. From the source root:
+**Linux x86-64 CPU, glibc 2.35 or newer.** Put a short English recording named
+`speech.wav` in a fresh directory and open a terminal there. You'll need
+`curl`, `sha256sum` and an internet connection for setup. No GitHub login,
+Rust toolchain, GPU or API key required.
 
 ```sh
-cargo build --locked --release -p melstride -p melstride-runner-transcribe
-target="$(cargo metadata --no-deps --format-version 1 |
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-bin="$target/release"
-
-"$bin/melstride" pull whisper:tiny
-"$bin/melstride" run whisper:tiny speech.wav
+base=https://github.com/kevnoutsawo/melstride/releases/download/v0.1.0-alpha.1
+curl -fL "$base/melstride" -o melstride &&
+  echo '28232108ad08b4da65b38e423af0d19b8bfc9f3bb6325961b2b6217c55180ef6  melstride' | sha256sum -c - &&
+  chmod +x melstride &&
+  ./melstride pull whisper:tiny &&
+  ./melstride run whisper:tiny speech.wav
 ```
 
-Replace `speech.wav` with a local WAV recording. The language setting defaults
-to English; see [language and models](docs/QUICKSTART.md#language-and-models).
-The [quickstart](docs/QUICKSTART.md) also covers Parakeet, offline use and
-cleanup.
+First pull installs a CPU-matched runner and Whisper Tiny (~78 MB of weights).
+The checksum checks file integrity. This alpha is unsigned. The transcript
+appears on stdout and timings on stderr. For example, a voice note might return
+`The train leaves at 9. I'll meet you at the station.`
 
-![Melstride transcribes WAV audio locally with Whisper or Parakeet by default. The HTTP server can optionally route audio to OpenAI. Both paths return text.](docs/assets/transcription.svg)
+Try `./melstride run whisper:tiny speech.wav` again offline. If a model download
+stops, repeat `./melstride pull whisper:tiny` to resume. See [all eight transcription models](docs/QUICKSTART.md#language-and-models)
+or [troubleshooting](docs/QUICKSTART.md#troubleshooting).
 
-Transcription is local by default. The CLI and Rust library run locally. The
-HTTP server sends audio to OpenAI only if you enable cloud
-[routing](docs/API.md#configuration-configmelstrideconfigtoml) and supply an API
-key.
+## Local HTTP
 
-Optional features, not needed for transcription:
+Keep the following command running in the same directory.
 
-- [Chat completions](docs/API.md#post-v1chatcompletions) through a local GGUF
-  model with the llama.cpp runner, or a configured provider. Chat routing also
-  defaults to `local_only`.
-- [Voice activity detection](docs/VAD.md) for complete clips with the ONNX
-  Runtime runner.
+```sh
+./melstride serve
+```
 
-Cloud runners and streaming VAD are planned, not available. See the
-[roadmap](docs/ROADMAP.md).
+Open another terminal in that directory. Check that your selected model has
+`"local":true` and `"capability":"transcribe"` before sending audio.
+
+```sh
+curl -fsS http://127.0.0.1:7342/v1/models
+```
+
+```sh
+curl --fail-with-body http://127.0.0.1:7342/v1/audio/transcriptions \
+  -F model=whisper:tiny -F file=@speech.wav
+```
+
+Read `text` from the JSON response. See the [runnable Python example](examples/transcribe.py)
+or inspect [OpenAPI](http://127.0.0.1:7342/openapi.json) while the server runs.
+The default desktop listener has no authentication. Other local users and
+processes can reach it. See [server authentication](docs/API.md#server-authentication)
+before allowing remote access.
+
+![HTTP transcription runs locally by default. OpenAI requires explicit cloud routing and a key.](docs/assets/Routing.png)
 
 ## Integrate with a coding agent
 
-Start the [local server](#local-http), then paste this prompt into your agent from your app's repository.
+Start the [local server](#local-http). Paste this prompt into your coding agent
+from your application's repository.
 
 ```text
-Add local WAV transcription to this project using Melstride.
-Inspect the app first and follow its existing HTTP and test conventions.
-Connect from the local backend to http://127.0.0.1:7342 by default.
-Make the base URL and model configurable. Default to whisper:tiny.
-Check GET /v1/models for the selected local model before sending audio.
-POST multipart/form-data to /v1/audio/transcriptions with fields
-file (WAV bytes and filename), model, and response_format=json.
-Return the response's text field. Handle timeouts, unavailable server,
-missing model and invalid audio with actionable errors.
-Never log audio or transcripts or silently fall back to a cloud service.
-Add mocked success and failure tests, run them, and show how to test
-with a local WAV file. Report any tests you could not run.
+Add local WAV transcription to this app's backend using Melstride.
+Inspect the app and follow its existing HTTP and test conventions.
+Default to http://127.0.0.1:7342 (no /v1 suffix) and whisper:tiny.
+Use trusted server configuration, never a URL from an incoming request.
+Keep connections on loopback, bypass proxies and reject redirects.
+Before uploading, GET /v1/models. Example entry in the JSON response:
+{"data":[{"id":"whisper:tiny","local":true,"capability":"transcribe"}]}
+Require all three fields on the SAME entry: exact configured id, local
+strictly true, capability "transcribe". Fail closed on missing fields.
+Only then POST /v1/audio/transcriptions as multipart/form-data with
+file (WAV bytes, filename speech.wav), model, response_format=json.
+Return the string in the JSON text field. Set explicit timeouts.
+Handle unavailable server, missing model, invalid WAV and timeouts.
+Never log audio or transcripts. Never switch providers automatically.
+Mock success and failure. Assert no upload for missing, remote, chat or
+incomplete model entries. Test against a running local server if available.
+Report tests run and show how to try one WAV file.
 ```
+
+## Release scope
+
+| Path | Available today |
+| --- | --- |
+| Linux x86-64 alpha | WAV transcription, baseline and x86-64-v3 CPU runners, CLI and HTTP. Parakeet checkpoints with a VAD head accept one segment per request. |
+| macOS and Windows | Workspace build and test CI. Packaged inference still needs validation. |
+| [Build from source](docs/QUICKSTART.md#build-from-source) | Rust library, [optional runners](docs/BACKENDS.md), local GGUF [chat](docs/API.md#post-v1chatcompletions) and [clip VAD](docs/VAD.md). |
+
+Local transcription is the default. The HTTP server can use OpenAI with explicit
+[cloud routing](docs/API.md#configuration-configmelstrideconfigtoml) and a key.
+Streaming VAD and dedicated cloud runners remain on the roadmap.
 
 ## Rust library
 
@@ -87,25 +113,6 @@ async fn main() -> Result<(), melstride::MelstrideError> {
 
 Pull the model first, and make the transcription runner available to your
 application. The [SDK quickstart](docs/QUICKSTART.md#rust-sdk) shows both.
-
-## Local HTTP
-
-Start the server and leave the terminal open:
-
-```sh
-"$bin/melstride" serve
-```
-
-From another terminal:
-
-```sh
-curl --fail-with-body http://127.0.0.1:7342/v1/audio/transcriptions \
-  -F model=whisper:tiny -F file=@speech.wav
-```
-
-The default desktop listener is unauthenticated on loopback, so other local
-processes and users can reach it. See the [API reference](docs/API.md) for the
-Unix socket, the authenticated server profile, request fields and errors.
 
 ## Development
 

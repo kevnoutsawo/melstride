@@ -8,16 +8,18 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
 
 ## Current milestone — Phase 5 public developer alpha
 
-Freeze feature development for `v0.1.0-alpha.1`. The first packaged target
-is Linux x86-64 CPU transcription with Whisper and Parakeet. Keep source
-private during preparation. Review the final release candidate before
-changing visibility. Publish only after approval.
+[v0.1.0-alpha.1](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)
+ships Linux x86-64 CPU transcription with Whisper and Parakeet. Anonymous
+installation, on-demand runner selection, model pulls and offline transcripts
+were verified against the published files.
 
-Follow the [release checklist](RELEASE.md). The source build and the
-published package have separate verification steps.
+**Next distribution milestone:** package Windows and macOS separately.
+CI builds and tests the source on all three systems. Each new release target
+needs its own CLI and runner assets, compatibility checks, notices, checksums
+and a clean install with real Whisper and Parakeet inference before shipping.
 
-- [x] Scan all 12 commits through `c297373` and the 21 historical workflow
-  logs for secrets. The only history match was a catalog key variable.
+See the [release checklist](RELEASE.md) for the first alpha process.
+
 - [x] Verify a clean local catalog install, Whisper Tiny pull, offline reuse,
   and matching CLI, HTTP and Rust SDK transcripts on Linux.
 - [x] Generate notices for the two default CPU binaries from the locked
@@ -29,11 +31,11 @@ published package have separate verification steps.
 - [x] Exclude the Kestrel segmentation port from both Linux packages.
   Confirm both variants match reference transcripts and work offline locally.
 - [ ] Repeat compatibility and performance checks on Ubuntu 22.04 release artifacts.
-- [ ] Stage the CLI, optional runners, notices and checksums privately.
-- [ ] Pin reviewed HTTPS assets and hashes in the production backend catalog.
-- [ ] Repeat clean installation, first pull and offline reuse with staged binaries.
-- [ ] Recheck onboarding and the agent prompt against the release candidate.
-- [ ] After approval, make the repository public, publish the alpha and
+- [x] Stage the CLI, optional runners, notices and checksums privately.
+- [x] Pin reviewed HTTPS assets and hashes in the production backend catalog.
+- [x] Repeat clean installation, first pull and offline reuse with staged binaries.
+- [x] Recheck onboarding and the agent prompt against the release candidate.
+- [x] After approval, make the repository public, publish the alpha and
   verify anonymous downloads from a clean environment.
 
 ## Phase 4 implementation and remaining validation
@@ -118,7 +120,7 @@ These improvements do not block the first release.
 
 ## Release sequence
 
-5. Ship the Linux CPU transcription alpha above. After initial release,
+5. Expand distribution beyond the Linux CPU transcription alpha. Then
    schedule cloud runners, broader format support, Vulkan, additional
    models and physical testing on more CPU generations. Speech generation
    requires voice permissions, watermarking and safety checks in Phase 7.
@@ -129,7 +131,7 @@ These improvements do not block the first release.
 9. Server quotas, rate limits, provider usage, metering, accelerator packs,
    auto-tuning and Melstride Cloud. Separate reported charges from estimates.
 
-The SDK and hosted products are planned. No hosted billing is active.
+The Rust library is available from source. Published SDK packages and hosted products are planned. No hosted billing is active.
 
 ## Hardware tiers
 

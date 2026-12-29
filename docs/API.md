@@ -11,7 +11,14 @@ melstride pull whisper:tiny     # 78 MB (Whisper .bin; melstride-runner-transcri
 melstride pull parakeet:0.6b-v3 # 740 MB (Parakeet TDT 0.6B v3 by NVIDIA, CC-BY-4.0; runner subprocess)
 ```
 
-Examples use the desktop profile and `U=http://127.0.0.1:7342` unless indicated.
+Examples assume the CLI is on your PATH. For the downloaded Linux binary
+use `./melstride` from its directory. In the client terminal, set the desktop
+base URL before running the curl examples.
+
+```sh
+U=http://127.0.0.1:7342
+```
+
 
 ## Desktop transports
 
@@ -135,6 +142,10 @@ curl -s $U/openapi.json | jq '.paths | keys'
 
 ### `GET /v1/models`
 
+For a local transcription client, require the chosen `id`, `local: true`
+and `capability: "transcribe"` on the same entry before sending audio.
+See the [Python example](../examples/transcribe.py).
+
 Lists downloaded transcription and GGUF chat models, plus configured
 providers allowed by routing. Local chat models require a CPU llama.cpp runner that passes the startup
 probe. Restart the server after installing or replacing the runner.
@@ -215,7 +226,7 @@ cargo build --locked --release --workspace --features melstride-runner-llama/lla
 "$bin/melstride" serve
 ```
 
-Use the `bin` variable from the [quick start](../README.md#quick-start).
+Use the `bin` variable from the [source build](QUICKSTART.md#build-from-source).
 Keep the llama runner beside the server. In a second terminal try
 
 ```sh
