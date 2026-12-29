@@ -1,8 +1,12 @@
 [package]
 name = "melstride-runner-onnx"
+description = "Subprocess ONNX Runtime runner for Melstride Silero VAD"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+publish = false
+authors.workspace = true
 license.workspace = true
 
 [features]

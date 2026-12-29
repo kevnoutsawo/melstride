@@ -5,9 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["audio", "models", "speech-to-text", "melstride"]
+categories = ["multimedia::audio"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "manifest.toml", "src/**"]
 
 [dependencies]
 melstride-core = { workspace = true }

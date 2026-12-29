@@ -1,13 +1,17 @@
 [package]
 name = "melstride"
-description = "Melstride engine daemon: OpenAI/Ollama-compatible local voice API and model manager"
+description = "Local-first audio inference Rust SDK, CLI, and OpenAI-compatible HTTP daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["audio", "speech-to-text", "whisper", "parakeet", "transcription"]
+categories = ["multimedia::audio", "command-line-utilities"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "backends.json", "src/**", "examples/**"]
 
 [dependencies]
 melstride-core = { workspace = true }

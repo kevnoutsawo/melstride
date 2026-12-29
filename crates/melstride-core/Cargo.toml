@@ -1,13 +1,17 @@
 [package]
 name = "melstride-core"
-description = "Pipeline orchestrator, state machine, config, and routing for Melstride"
+description = "Shared types, configuration, routing, and runner protocol for Melstride"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["audio", "speech-to-text", "transcription", "melstride"]
+categories = ["multimedia::audio", "config"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "src/**"]
 
 [dependencies]
 thiserror = { workspace = true }

@@ -1,13 +1,17 @@
 [package]
 name = "melstride-asr"
-description = "Model-agnostic ASR: local engines and cloud adapters for Melstride"
+description = "ASR backend traits and cloud transcription adapters for Melstride"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["audio", "asr", "speech-to-text", "transcription", "melstride"]
+categories = ["multimedia::audio", "api-bindings"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "src/**"]
 
 [dependencies]
 melstride-core = { workspace = true }

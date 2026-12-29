@@ -1,13 +1,17 @@
 [package]
 name = "melstride-audio"
-description = "WAV decoding and preprocessing for Melstride"
+description = "Audio decoding, resampling, and normalization for Melstride"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["audio", "wav", "resampling", "melstride"]
+categories = ["multimedia::audio"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "src/**"]
 
 [dependencies]
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac"], optional = true }

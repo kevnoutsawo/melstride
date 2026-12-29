@@ -1,13 +1,17 @@
 [package]
 name = "melstride-polish"
-description = "LLM text cleanup and formatting for Melstride dictation mode"
+description = "LLM text cleanup and chat backends for Melstride"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
 authors.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["llm", "transcription", "text-processing", "melstride"]
+categories = ["text-processing", "api-bindings"]
+include = ["Cargo.toml", "LICENSE", "NOTICE", "README.md", "src/**"]
 
 [features]
 default = []
