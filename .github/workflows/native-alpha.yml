@@ -115,7 +115,7 @@ jobs:
         include:
           - os: windows-2022
             asset: melstride-v0.1.0-alpha.1-windows-x86_64.zip
-          - os: macos-26
+          - os: macos-latest
             asset: melstride-v0.1.0-alpha.1-macos-arm64.tar.gz
     steps:
       - name: Checkout packaging scripts (current branch)
