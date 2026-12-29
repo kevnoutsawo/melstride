@@ -11,12 +11,9 @@ See [CPU validation](VALIDATION.md) for the first post-split measurements.
 [v0.1.0-alpha.1](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)
 ships Linux x86-64 CPU transcription with Whisper and Parakeet. Anonymous
 installation, on-demand runner selection, model pulls and offline transcripts
-were verified against the published files.
-
-**Next distribution milestone:** package Windows and macOS separately.
-CI builds and tests the source on all three systems. Each new release target
-needs its own CLI and runner assets, compatibility checks, notices, checksums
-and a clean install with real Whisper and Parakeet inference before shipping.
+were verified against the published files. CI builds and tests the source on
+Linux, Windows and macOS, but Windows x64, macOS arm64 and Vulkan GPU packages
+are not yet shipped.
 
 See the [release checklist](RELEASE.md) for the first alpha process.
 
@@ -37,6 +34,31 @@ See the [release checklist](RELEASE.md) for the first alpha process.
 - [x] Recheck onboarding and the agent prompt against the release candidate.
 - [x] After approval, make the repository public, publish the alpha and
   verify anonymous downloads from a clean environment.
+
+## Next release — Windows x64, macOS arm64 and optional Vulkan GPU
+
+Prioritize Windows x64, macOS arm64 and optional Vulkan GPU acceleration for
+the next release. Keep the default engine install minimal and CPU-first; ship
+each platform and the optional Vulkan runner as independent native packages.
+
+Validation gates required before shipping:
+
+- [ ] **Independent native packages:** build and stage separate native CLI and
+  runner assets for Windows x64 and macOS arm64, plus an opt-in Vulkan GPU
+  runner package, each with pinned hashes, checksums and third-party notices.
+- [ ] **Clean installs:** verify fresh installs from staged and published
+  artifacts, first model pull and offline reuse on clean Windows x64, macOS
+  arm64 and Vulkan-capable hosts.
+- [ ] **Actual models:** run end-to-end transcription with real Whisper and
+  Parakeet weights across CLI and HTTP interfaces on each target.
+- [ ] **Compatibility:** validate OS, architecture, runtime and Vulkan
+  device/driver detection before selecting or installing a runner.
+- [ ] **CPU fallback:** verify clean fallback to the CPU runner when Vulkan is
+  absent, unsupported or fails initialization, with no broken sessions or
+  orphan processes.
+- [ ] **Latency and accuracy:** measure cold load, warm p50/p95 latency,
+  non-model overhead and peak RSS against CPU baselines and T1 budgets, and
+  confirm transcript accuracy matches reference outputs on each target.
 
 ## Phase 4 implementation and remaining validation
 
@@ -142,10 +164,11 @@ These improvements do not block the first release.
 
 ## Release sequence
 
-5. Expand distribution beyond the Linux CPU transcription alpha. Then
-   schedule cloud runners, broader format support, Vulkan, additional
-   models and physical testing on more CPU generations. Speech generation
-   requires voice permissions, watermarking and safety checks in Phase 7.
+5. Ship Windows x64, macOS arm64 and optional Vulkan GPU packages once all
+   clean-install, compatibility, CPU fallback, latency and accuracy gates pass.
+   Then schedule cloud runners, broader format support, additional models and
+   physical testing on more CPU generations. Speech generation requires voice
+   permissions, watermarking and safety checks in Phase 7.
 6. Support the Miril client with partial transcripts, cancellation, VAD and
    optional denoising. Retain denoising only if word error rate improves.
 7. Expand voices, realtime transport, accessibility and SDK coverage.
