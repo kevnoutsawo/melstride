@@ -1,4 +1,7 @@
 /target
+/bindings/c/target/
+__pycache__/
+*.pyc
 /models/*.bin
 /models/*.gguf
 /models/*.onnx

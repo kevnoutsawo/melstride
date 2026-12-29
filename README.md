@@ -1,17 +1,18 @@
 # ![Melstride — Local-first audio inference](docs/assets/melstride.svg)
 
 **Melstride** is a local-first audio inference engine. Use it from the command
-line, from Rust, or through an OpenAI-compatible HTTP endpoint. The planned
-first release target is `v0.1.0-alpha.1`: Whisper and Parakeet transcription on
-Linux x86-64 CPUs.
+line, from Rust, or through an OpenAI-compatible HTTP endpoint. The first
+release target is `v0.1.0-alpha.1`: Whisper and Parakeet transcription on CPU.
+
+**[Embed Melstride in your app](docs/EMBEDDING.md)**
 
 [Quickstart](docs/QUICKSTART.md) · [Agent prompt](#integrate-with-a-coding-agent) · [Rust](#rust-library) · [HTTP](#local-http) · [API reference](docs/API.md) · [Roadmap](docs/ROADMAP.md)
 
 ## Platform status
 
-- **Linux x86-64 CPU:** first packaged target. No packages are published yet.
-- **macOS and Windows:** CI is configured to build and test the workspace.
-  Packaged distributions and real-model inference are not yet validated.
+- **Prerelease:** [`v0.1.0-alpha.1` on GitHub](https://github.com/kevnoutsawo/melstride/releases/tag/v0.1.0-alpha.1)
+  provides CPU builds for Windows x64 and Linux x64. macOS arm64 is in staging.
+- **Source build:** see [Quick start](#quick-start).
 
 ## Quick start
 

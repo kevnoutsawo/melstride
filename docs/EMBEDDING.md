@@ -1,0 +1,111 @@
+# Embedding Melstride in your app
+
+Melstride runs transcription in a separate **runner** process that your app
+launches and talks to over pipes. Embedding ships three things: your app
+(linked to the SDK), the runner executable, and a pulled model.
+
+Release `v0.1.0-alpha.1` provides CPU CLI and runner builds for Linux x64 and
+Windows x64. macOS arm64 is in staging and not released. Rust apps depend on
+the [`melstride`](https://crates.io/crates/melstride) crate; the Python, Node
+and C bindings are built locally from this checkout.
+
+## Pick an integration
+
+| Your app | Use | Where |
+| --- | --- | --- |
+| Rust | `LocalTranscriber` ([crates.io](https://crates.io/crates/melstride)) | [below](#rust) |
+| C, C++, other FFI | C ABI library `melstride_ffi` | `bindings/c` ([build](#c-abi)) |
+| Python | ctypes binding over the C ABI | [`bindings/python`](../bindings/python/README.md) |
+| Node.js | binding over the C ABI | [`bindings/node`](../bindings/node/README.md) |
+| Any language | Local HTTP server | [Quickstart](QUICKSTART.md#http), [API](API.md) |
+
+## Rust
+
+```toml
+[dependencies]
+melstride = "=0.1.0-alpha.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), melstride::MelstrideError> {
+    let s = melstride::LocalTranscriber::load("whisper:tiny").await?;
+    println!("{}", s.transcribe_wav("speech.wav").await?.text);
+    Ok(())
+}
+```
+
+`load` starts the runner and never downloads weights. Reuse one
+`LocalTranscriber`: each load pays model startup. Dropping it stops the runner.
+The `=` pins the exact pre-release version, which Cargo never picks by default.
+Upgrade the crate and runner together; they must share a protocol version.
+
+## C ABI
+
+`bindings/c` is an independent Cargo workspace, so build it with
+`--manifest-path`. Its output directory may be configured, so ask Cargo:
+
+```sh
+cargo build --release --manifest-path bindings/c/Cargo.toml
+cargo metadata --no-deps --format-version 1 --manifest-path bindings/c/Cargo.toml |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'
+```
+
+The library is `release/libmelstride_ffi.so` (Linux), `melstride_ffi.dll`
+(Windows) or `libmelstride_ffi.dylib` (macOS) under that directory. Python and
+Node read its **absolute** path from `MELSTRIDE_FFI_LIBRARY`: a relative path
+depends on the working directory, and a bare name falls back to the OS search
+path, which can load the wrong library. Set it in your app's launcher.
+
+## Get the runner
+
+Prefer the prebuilt release CLI and runner. They come from the alpha packaging
+wrapper, which excludes a component with unconfirmed redistribution terms.
+**Do not redistribute stock transcribe.cpp builds**, including plain
+`cargo build` output; see [Binary licensing](LICENSING.md#open-distribution-question).
+Ship `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.md` with every binary.
+
+- **Managed (Linux only):** the platform-specific catalog of sizes and SHA-256
+  values is embedded only in the downloaded Linux CLI.
+  `melstride backend install transcribe` verifies and installs the runner under
+  the data directory, where the library finds it. Windows and macOS archives
+  have no managed install: they include the runner beside the CLI, so use the
+  bundled path below.
+- **Bundled (recommended for embedding):** copy the release runner
+  (`melstride-runner-transcribe`, `.exe` on Windows) into a directory you control
+  and set an absolute `runner_dir`:
+
+```toml
+# config.toml: ~/.config/melstride/ on Linux, the OS config dir elsewhere
+[daemon]
+runner_dir = "/abs/path/to/your-app/runners"
+```
+
+While `runner_dir` is set, `backend install transcribe` refuses: you own the
+directory. The runner is never found via `PATH`, so a file earlier on `PATH`
+cannot stand in. Use an absolute path because for Python and Node the host
+executable is `python` or `node`. See [backends](BACKENDS.md#locations-and-memory).
+
+Source builds (`cargo build --locked --release -p melstride-runner-transcribe`)
+are for development only.
+
+## Pre-pull the model
+
+Runtime calls never download. Run `melstride pull whisper:tiny` once at install
+or first run (SHA-256 verified), as the same user and environment as your app so
+both see one data directory. A missing model fails `load` with `model not
+installed. Run melstride pull <model>`. After the pull, transcription works
+offline. `melstride ls` lists models and licences (Parakeet needs CC-BY-4.0
+credit).
+
+## Windows and signing
+
+Target machines need the Microsoft Visual C++ Redistributable (x64); without
+it the runner and `melstride_ffi.dll` may fail to start. Releases are
+not guaranteed to be signed, and SHA-256 detects damage, not authorship.
+Authenticode-sign your
+app, DLL and runner to avoid SmartScreen warnings. On macOS, sign every
+Mach-O inside-out with your Developer ID, enable the hardened runtime, notarize
+and staple. Re-test after signing. The runner runs with your users' rights, so
+install it where only your installer and administrators can write.

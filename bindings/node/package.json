@@ -1,0 +1,17 @@
+{
+  "name": "melstride",
+  "version": "0.1.0-alpha.1",
+  "description": "Node.js binding for the Melstride C ABI (melstride_ffi), non-blocking via worker_threads + koffi",
+  "main": "index.js",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": { "node": ">=18" },
+  "files": ["index.js", "worker.js", "README.md"],
+  "scripts": {
+    "test": "node --test test/session.test.js",
+    "example": "node example.js"
+  },
+  "dependencies": {
+    "koffi": "^2.0.0"
+  }
+}
