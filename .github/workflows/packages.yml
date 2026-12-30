@@ -97,8 +97,7 @@ jobs:
 
   stage-release:
     name: Stage Linux x86_64 CPU release
-    # Manual runs in a private repository only, so the artifact stays private.
-    if: github.event_name == 'workflow_dispatch' && github.event.repository.private
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release/alpha-2'
     needs: linux-x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 45

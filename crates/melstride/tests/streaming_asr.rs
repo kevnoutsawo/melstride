@@ -478,6 +478,7 @@ async fn native_streaming_handles_mid_stream_crash_respawn_timeout_and_invalid_i
     let hung_runner = RunnerTranscriber::spawn(&info, Path::new("/dev/null"), None, &hung_opts)
         .await
         .expect("spawn hung streaming runner");
+    #[cfg(target_os = "linux")]
     let hung_pid = hung_runner.info().pid;
     let mut hs = hung_runner.start_session();
     hs.audio.send(vec![0.1f32; 160]).await.unwrap();
@@ -658,6 +659,7 @@ async fn native_streaming_tolerates_stray_stdout_fails_fast_on_garbage_and_exits
     )
     .await
     .expect("spawn noisy streaming runner");
+    #[cfg(target_os = "linux")]
     let noisy_pid = noisy.info().pid;
     let mut s = noisy.start_session();
     // Drop the RunnerTranscriber handle while the streaming session is still active:
@@ -688,6 +690,7 @@ async fn native_streaming_tolerates_stray_stdout_fails_fast_on_garbage_and_exits
     )
     .await
     .expect("spawn garbage streaming runner");
+    #[cfg(target_os = "linux")]
     let bad_pid = bad.info().pid;
     let mut bs = bad.start_session();
     let started = Instant::now();
