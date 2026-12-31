@@ -79,6 +79,21 @@ class PerfGateTest(unittest.TestCase):
                 self.assertEqual(self.gate(**{key: value}), 2)
                 self.assertEqual(self.gate(baseline={key: value}), 2)
 
+    def test_backend_validation_and_mismatch(self):
+        vk = {
+            "backend": "vulkan",
+            "backend_verified": True,
+            "backend_marker": {"hardware_gpu": True},
+        }
+        self.assertEqual(self.gate(baseline=vk, **vk), 0)
+        self.assertEqual(self.gate(baseline={"backend": "cpu"}, **vk), 1)
+        self.assertEqual(self.gate(backend="vulkan", backend_verified=False), 2)
+        self.assertEqual(
+            self.gate(backend="vulkan", backend_verified=True, backend_marker={"hardware_gpu": False}),
+            2,
+        )
+        self.assertEqual(self.gate(backend="metal"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

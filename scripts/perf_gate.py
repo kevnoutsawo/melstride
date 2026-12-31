@@ -46,6 +46,16 @@ def validate(report):
         raise ValueError("ipc_p50_ms must be a finite number >= 0")
     if report["p95_ms"] < report["p50_ms"]:
         raise ValueError("p95_ms must be >= p50_ms")
+    backend = report.get("backend")
+    if backend is not None:
+        if backend not in ("cpu", "vulkan"):
+            raise ValueError("backend must be 'cpu' or 'vulkan'")
+        if backend == "vulkan":
+            if report.get("backend_verified") is not True:
+                raise ValueError("vulkan report must have backend_verified=True")
+            marker = report.get("backend_marker")
+            if not isinstance(marker, dict) or marker.get("hardware_gpu") is not True:
+                raise ValueError("vulkan report must include hardware_gpu=True marker")
 
 
 def compare(baseline, candidate, max_regression=10.0):
@@ -55,6 +65,10 @@ def compare(baseline, candidate, max_regression=10.0):
         for key in WORKLOAD
         if baseline[key] != candidate[key]
     ]
+    if baseline.get("backend") != candidate.get("backend"):
+        failures.append(
+            f"backend mismatch: {baseline.get('backend')!r} != {candidate.get('backend')!r}"
+        )
     if failures:
         return failures  # Different workloads: metrics are not comparable.
     if baseline["transcript_sha256"] != candidate["transcript_sha256"]:

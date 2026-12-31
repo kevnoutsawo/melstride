@@ -2,7 +2,7 @@
 //! the shared [`RunnerProcess`] supervisor (docs/RUNNER.md D3/D4/D6, Slice 3).
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,8 +24,137 @@ pub use crate::runner_process::{
     write_json_async,
 };
 
-/// Executable basename for the `transcribe.cpp` runner subprocess.
+/// Executable basename for the default CPU `transcribe.cpp` runner subprocess.
 pub const TRANSCRIBE_RUNNER_BIN: &str = "melstride-runner-transcribe";
+
+/// Executable basename for the opt-in Vulkan `transcribe.cpp` runner subprocess.
+pub const TRANSCRIBE_VULKAN_RUNNER_BIN: &str = "melstride-runner-transcribe-vulkan";
+
+/// Environment variable for explicit opt-in Vulkan device selection (0-based numeric index).
+pub const VULKAN_DEVICE_ENV: &str = "MELSTRIDE_VULKAN_DEVICE";
+
+/// Environment keys forwarded to CPU `melstride-runner-transcribe` beyond the base
+/// allowlist (`PATH`, `HOME`, `LANG`, `XDG_*`). Keeps Vulkan env isolated from CPU runs.
+pub(crate) const TRANSCRIBE_CPU_EXTRA_ENV: &[&str] = &["TRANSCRIBE_"];
+
+/// Environment keys forwarded to `melstride-runner-transcribe-vulkan` beyond the base
+/// allowlist (`PATH`, `HOME`, `LANG`, `XDG_*`). Exact keys avoid exposing
+/// unrelated `MELSTRIDE_*` secrets such as `MELSTRIDE_API_KEY`.
+pub(crate) const TRANSCRIBE_EXTRA_ENV: &[&str] = &[
+    "TRANSCRIBE_",
+    "MELSTRIDE_VULKAN_DEVICE",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+];
+
+/// Effective transcription runner target resolved from `[daemon] runner_backend`,
+/// `MELSTRIDE_VULKAN_DEVICE`, and host OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscribeRunnerSelection {
+    /// Default CPU runner (`melstride-runner-transcribe`).
+    Cpu,
+    /// Opt-in Vulkan runner (`melstride-runner-transcribe-vulkan`), never falling back to CPU.
+    Vulkan { device_index: Option<usize> },
+}
+
+impl TranscribeRunnerSelection {
+    /// Executable basename for this selection (without platform `.exe` suffix).
+    pub fn bin_name(self) -> &'static str {
+        match self {
+            Self::Cpu => TRANSCRIBE_RUNNER_BIN,
+            Self::Vulkan { .. } => TRANSCRIBE_VULKAN_RUNNER_BIN,
+        }
+    }
+
+    pub(crate) fn extra_env_prefixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Cpu => TRANSCRIBE_CPU_EXTRA_ENV,
+            Self::Vulkan { .. } => TRANSCRIBE_EXTRA_ENV,
+        }
+    }
+}
+
+/// Parse `MELSTRIDE_VULKAN_DEVICE` into an optional 0-based Vulkan device index.
+/// Unset or empty disables opt-in Vulkan (preserving CPU default). Any other
+/// value must be a base-10 non-negative integer (e.g. `0`).
+pub fn parse_vulkan_device_env(raw: Option<&OsStr>) -> Result<Option<usize>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(s) = raw.to_str() else {
+        return Err(format!(
+            "invalid {VULKAN_DEVICE_ENV}: value is not valid UTF-8 \
+             (expected a non-negative integer Vulkan device index, e.g. 0)"
+        ));
+    };
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid {VULKAN_DEVICE_ENV}='{s}': expected a non-negative integer Vulkan device index (e.g. 0)"
+        ));
+    }
+    let idx = s.parse::<usize>().map_err(|_| {
+        format!("invalid {VULKAN_DEVICE_ENV}='{s}': Vulkan device index is out of range")
+    })?;
+    Ok(Some(idx))
+}
+
+/// Resolve the effective transcription runner from `[daemon] runner_backend`
+/// (`auto | cpu | vulkan`), `MELSTRIDE_VULKAN_DEVICE`, and `target_os`.
+///
+/// - Unset or empty `MELSTRIDE_VULKAN_DEVICE` with `auto` or `cpu` selects CPU.
+/// - `MELSTRIDE_VULKAN_DEVICE=<N>` with `auto` or `vulkan` selects
+///   `melstride-runner-transcribe-vulkan` exclusively (never CPU).
+/// - Explicit `cpu` always selects CPU.
+/// - macOS is CPU-only: any Vulkan request fails clearly without CPU fallback.
+pub fn resolve_transcribe_runner_for_os(
+    backend: &str,
+    vulkan_device_env: Option<&OsStr>,
+    target_os: &str,
+) -> Result<TranscribeRunnerSelection, String> {
+    let normalized = backend.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "cpu" => Ok(TranscribeRunnerSelection::Cpu),
+        "auto" => match parse_vulkan_device_env(vulkan_device_env)? {
+            None => Ok(TranscribeRunnerSelection::Cpu),
+            Some(idx) => {
+                if target_os == "macos" {
+                    return Err(format!(
+                        "Vulkan GPU backend ({VULKAN_DEVICE_ENV}={idx}) is not supported on macOS (CPU-only); \
+                         unset {VULKAN_DEVICE_ENV} to use CPU"
+                    ));
+                }
+                Ok(TranscribeRunnerSelection::Vulkan {
+                    device_index: Some(idx),
+                })
+            }
+        },
+        "vulkan" => {
+            let device_index = parse_vulkan_device_env(vulkan_device_env)?;
+            if target_os == "macos" {
+                return Err(format!(
+                    "Vulkan GPU backend is not supported on macOS (CPU-only); \
+                     use [daemon] runner_backend = \"cpu\" or \"auto\" and unset {VULKAN_DEVICE_ENV}"
+                ));
+            }
+            Ok(TranscribeRunnerSelection::Vulkan { device_index })
+        }
+        _ => Err(format!(
+            "invalid [daemon] runner_backend '{backend}' (expected auto, cpu, or vulkan)"
+        )),
+    }
+}
+
+/// Resolve the effective transcription runner for the current environment and host OS.
+pub fn resolve_transcribe_runner(backend: &str) -> Result<TranscribeRunnerSelection, String> {
+    resolve_transcribe_runner_for_os(
+        backend,
+        std::env::var_os(VULKAN_DEVICE_ENV).as_deref(),
+        std::env::consts::OS,
+    )
+}
 
 /// Executable basename for the `llama.cpp` GGUF chat runner subprocess.
 pub const LLAMA_RUNNER_BIN: &str = "melstride-runner-llama";
@@ -219,14 +348,17 @@ pub struct RunnerTranscriber {
 }
 
 impl RunnerTranscriber {
-    /// Spawn `melstride-runner-transcribe` for `info` at `model_path` and wait for its
-    /// `ready` handshake (with `opts.ready_timeout`, default 60 s).
+    /// Spawn the selected transcription runner (`melstride-runner-transcribe` by
+    /// default, or `melstride-runner-transcribe-vulkan` when Vulkan is opted in)
+    /// for `info` at `model_path` and wait for its `ready` handshake (with
+    /// `opts.ready_timeout`, default 60 s).
     pub async fn spawn(
         info: &ModelInfo,
         model_path: &Path,
         default_language: Option<String>,
         opts: &RunnerSpawnOptions,
     ) -> Result<Self, MelstrideError> {
+        let selection = resolve_transcribe_runner(&opts.backend).map_err(MelstrideError::Config)?;
         let mut args = vec![
             OsString::from("--model"),
             model_path.as_os_str().to_os_string(),
@@ -245,11 +377,11 @@ impl RunnerTranscriber {
         args.extend(opts.extra_args.iter().map(OsString::from));
 
         let process = RunnerProcess::spawn(RunnerProcessConfig {
-            bin_name: TRANSCRIBE_RUNNER_BIN,
+            bin_name: selection.bin_name(),
             runner_dir: opts.runner_dir.as_deref(),
             label: &info.reference,
             args,
-            extra_env_prefixes: &["TRANSCRIBE_"],
+            extra_env_prefixes: selection.extra_env_prefixes(),
             ready_timeout: opts.ready_timeout,
             deadline_base: opts.deadline_base,
         })
@@ -1168,6 +1300,105 @@ mod tests {
         assert_eq!(
             effective_language(&parakeet_ready, Some("en"), Some("fr".into())),
             Some("fr".into())
+        );
+    }
+
+    #[test]
+    fn parse_vulkan_device_env_validates_indices() {
+        assert_eq!(parse_vulkan_device_env(None).unwrap(), None);
+        assert_eq!(parse_vulkan_device_env(Some(OsStr::new(""))).unwrap(), None);
+        assert_eq!(
+            parse_vulkan_device_env(Some(OsStr::new("0"))).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_vulkan_device_env(Some(OsStr::new("3"))).unwrap(),
+            Some(3)
+        );
+        for bad in ["-1", "abc", "0,1", " 0", "0 ", "+0", "0x0", "1.0", " "] {
+            let err = parse_vulkan_device_env(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                err.contains(VULKAN_DEVICE_ENV) && err.contains(bad),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+        let overflow = "999999999999999999999999999999999";
+        let err = parse_vulkan_device_env(Some(OsStr::new(overflow))).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn transcribe_runner_selection_separates_cpu_vulkan_and_preserves_macos_cpu_only() {
+        for os in ["linux", "windows"] {
+            // Default: unset or empty env selects CPU binary without Vulkan env forwarding.
+            for env_val in [None, Some(OsStr::new(""))] {
+                let sel = resolve_transcribe_runner_for_os("auto", env_val, os).unwrap();
+                assert_eq!(sel, TranscribeRunnerSelection::Cpu);
+                assert_eq!(sel.bin_name(), TRANSCRIBE_RUNNER_BIN);
+                assert_eq!(sel.extra_env_prefixes(), TRANSCRIBE_CPU_EXTRA_ENV);
+            }
+
+            // Opt-in MELSTRIDE_VULKAN_DEVICE=<idx> selects Vulkan binary exclusively.
+            for (raw, idx) in [("0", 0), ("1", 1), ("2", 2)] {
+                let sel =
+                    resolve_transcribe_runner_for_os("auto", Some(OsStr::new(raw)), os).unwrap();
+                assert_eq!(
+                    sel,
+                    TranscribeRunnerSelection::Vulkan {
+                        device_index: Some(idx)
+                    }
+                );
+                assert_eq!(sel.bin_name(), TRANSCRIBE_VULKAN_RUNNER_BIN);
+                assert_eq!(sel.extra_env_prefixes(), TRANSCRIBE_EXTRA_ENV);
+            }
+
+            // Explicit runner_backend = "vulkan" selects Vulkan binary with or without index.
+            assert_eq!(
+                resolve_transcribe_runner_for_os("vulkan", None, os).unwrap(),
+                TranscribeRunnerSelection::Vulkan { device_index: None }
+            );
+            assert_eq!(
+                resolve_transcribe_runner_for_os("Vulkan", Some(OsStr::new("1")), os).unwrap(),
+                TranscribeRunnerSelection::Vulkan {
+                    device_index: Some(1)
+                }
+            );
+
+            // Explicit runner_backend = "cpu" stays on CPU even if MELSTRIDE_VULKAN_DEVICE is set.
+            assert_eq!(
+                resolve_transcribe_runner_for_os("cpu", Some(OsStr::new("0")), os).unwrap(),
+                TranscribeRunnerSelection::Cpu
+            );
+
+            // Invalid env or backend fails clearly.
+            assert!(resolve_transcribe_runner_for_os("auto", Some(OsStr::new("-1")), os).is_err());
+            assert!(resolve_transcribe_runner_for_os("vulkan", Some(OsStr::new("x")), os).is_err());
+            assert!(resolve_transcribe_runner_for_os("cuda", None, os).is_err());
+        }
+
+        // macOS stays strictly CPU-only.
+        assert_eq!(
+            resolve_transcribe_runner_for_os("auto", None, "macos").unwrap(),
+            TranscribeRunnerSelection::Cpu
+        );
+        assert_eq!(
+            resolve_transcribe_runner_for_os("auto", Some(OsStr::new("")), "macos").unwrap(),
+            TranscribeRunnerSelection::Cpu
+        );
+        assert_eq!(
+            resolve_transcribe_runner_for_os("cpu", Some(OsStr::new("0")), "macos").unwrap(),
+            TranscribeRunnerSelection::Cpu
+        );
+        let mac_env_err =
+            resolve_transcribe_runner_for_os("auto", Some(OsStr::new("0")), "macos").unwrap_err();
+        assert!(
+            mac_env_err.contains("macOS") && mac_env_err.contains("CPU-only"),
+            "{mac_env_err}"
+        );
+        let mac_cfg_err = resolve_transcribe_runner_for_os("vulkan", None, "macos").unwrap_err();
+        assert!(
+            mac_cfg_err.contains("macOS") && mac_cfg_err.contains("CPU-only"),
+            "{mac_cfg_err}"
         );
     }
 }

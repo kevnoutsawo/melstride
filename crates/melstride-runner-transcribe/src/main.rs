@@ -14,6 +14,7 @@
 //!   JSON responses through a mutex-guarded buffered stdout.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,12 +32,18 @@ use melstride_core::runner::{
     claim_frame_pipe, read_frame, read_frame_header, write_json,
 };
 use transcribe_cpp::{
-    Backend, CancelToken, CommitPolicy, Device, DeviceType, Error as TranscribeError, Model,
-    ModelOptions, RunOptions, Session, SessionOptions, Stream, StreamOptions, TimestampKind,
-    Transcript, backend_available, devices,
+    Backend, BackendMask, CancelToken, CommitPolicy, Device, DeviceType, Error as TranscribeError,
+    Model, ModelOptions, RunOptions, Session, SessionOptions, Stream, StreamOptions, TimestampKind,
+    Transcript, backend_available, devices, init_backends_with,
 };
 
 const SAMPLE_RATE: f32 = 16_000.0;
+
+/// Environment variable for explicit opt-in Vulkan device selection (0-based numeric index).
+const VULKAN_DEVICE_ENV: &str = "MELSTRIDE_VULKAN_DEVICE";
+
+/// Stable stderr marker prefix emitted right before `ReadyMessage::Ok`.
+const BACKEND_SELECTED_PREFIX: &str = "runner: backend_selected ";
 
 /// Maximum queued PCM chunks per open stream so the reader thread stays
 /// non-blocking and runner memory stays strictly bounded.
@@ -1157,117 +1164,514 @@ fn required_vram_bytes(model_size_bytes: u64) -> u64 {
     model_size_bytes.saturating_mul(6).div_ceil(5)
 }
 
-/// Choose a GPU device index if one fits `1.2 * model_size_bytes`.
-fn pick_fitting_gpu_index<'a>(
-    candidates: impl IntoIterator<Item = (usize, &'a Device)>,
-    needed_bytes: u64,
-) -> Option<usize> {
-    candidates
-        .into_iter()
-        .filter(|(_, d)| d.memory_free >= needed_bytes)
-        .max_by_key(|(_, d)| d.memory_free)
-        .map(|(idx, _)| idx)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedBackend {
+    Cpu,
+    Vulkan {
+        device_index: Option<usize>,
+        via_env: bool,
+    },
 }
 
-/// Build `ModelOptions` for the requested backend, checking GPU free memory
-/// against 1.2x the model file size so VRAM never spills (D5).
-fn choose_model_options(
-    backend: BackendArg,
-    model_size_bytes: u64,
-) -> Result<(ModelOptions, Option<u64>), String> {
-    let needed = required_vram_bytes(model_size_bytes);
-    let need_mb = needed / (1024 * 1024);
+/// Plain metadata view over `transcribe_cpp::Device` so hardware/software
+/// selection rules are unit-testable without native FFI handles.
+#[derive(Debug, Clone, Copy)]
+struct DeviceMeta<'a> {
+    name: &'a str,
+    description: &'a str,
+    kind: &'a str,
+    device_type: DeviceType,
+    memory_free: u64,
+}
 
-    match backend {
-        BackendArg::Cpu => Ok((
-            ModelOptions {
-                backend: Backend::Cpu,
-                ..Default::default()
-            },
-            None,
-        )),
-        BackendArg::Auto => {
-            let devs = devices();
-            let gpus: Vec<(usize, &Device)> = devs
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu))
-                .collect();
-            if gpus.is_empty() {
-                return Ok((
-                    ModelOptions {
-                        backend: Backend::Cpu,
-                        ..Default::default()
-                    },
-                    None,
-                ));
-            }
-            if let Some(idx) = pick_fitting_gpu_index(gpus.iter().copied(), needed) {
-                let dev = devs[idx].clone();
-                let before_free = dev.memory_free;
-                return Ok((
-                    ModelOptions {
-                        backend: Backend::Auto,
-                        device: Some(dev),
-                        ..Default::default()
-                    },
-                    Some(before_free),
-                ));
-            }
-            let max_free_mb =
-                gpus.iter().map(|(_, d)| d.memory_free).max().unwrap_or(0) / (1024 * 1024);
-            eprintln!(
-                "runner: GPU free memory ({max_free_mb} MB) < 1.2x model size ({need_mb} MB); loading on CPU"
-            );
-            Ok((
-                ModelOptions {
-                    backend: Backend::Cpu,
-                    ..Default::default()
-                },
-                None,
-            ))
+impl<'a> From<&'a Device> for DeviceMeta<'a> {
+    fn from(d: &'a Device) -> Self {
+        Self {
+            name: &d.name,
+            description: &d.description,
+            kind: &d.kind,
+            device_type: d.device_type,
+            memory_free: d.memory_free,
         }
+    }
+}
+
+enum SelectedBackend {
+    Cpu {
+        opts: ModelOptions,
+    },
+    Vulkan {
+        opts: ModelOptions,
+        device: Device,
+        device_index: usize,
+        free_before: u64,
+    },
+}
+
+impl SelectedBackend {
+    fn model_options(&self) -> &ModelOptions {
+        match self {
+            SelectedBackend::Cpu { opts } | SelectedBackend::Vulkan { opts, .. } => opts,
+        }
+    }
+}
+
+/// Parse `MELSTRIDE_VULKAN_DEVICE` into an optional 0-based Vulkan device index.
+/// Unset or empty disables opt-in Vulkan (preserving CPU default). Any other
+/// value must be a base-10 non-negative integer (e.g. `0`).
+fn parse_vulkan_device_env(raw: Option<&OsStr>) -> Result<Option<usize>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(s) = raw.to_str() else {
+        return Err(format!(
+            "invalid {VULKAN_DEVICE_ENV}: value is not valid UTF-8 \
+             (expected a non-negative integer Vulkan device index, e.g. 0)"
+        ));
+    };
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid {VULKAN_DEVICE_ENV}='{s}': expected a non-negative integer Vulkan device index (e.g. 0)"
+        ));
+    }
+    let idx = s.parse::<usize>().map_err(|_| {
+        format!("invalid {VULKAN_DEVICE_ENV}='{s}': Vulkan device index is out of range")
+    })?;
+    Ok(Some(idx))
+}
+
+/// Resolve the effective backend request from CLI `--backend` and
+/// `MELSTRIDE_VULKAN_DEVICE`.
+///
+/// CPU stays the default (even in Vulkan builds) unless Vulkan is explicitly
+/// requested via `MELSTRIDE_VULKAN_DEVICE=<N>` or `--backend vulkan`.
+/// Explicit `--backend cpu` always selects CPU.
+fn resolve_backend_request(
+    backend: BackendArg,
+    vulkan_device_env: Option<&OsStr>,
+) -> Result<RequestedBackend, String> {
+    match backend {
+        BackendArg::Cpu => Ok(RequestedBackend::Cpu),
+        BackendArg::Auto => match parse_vulkan_device_env(vulkan_device_env)? {
+            Some(idx) => Ok(RequestedBackend::Vulkan {
+                device_index: Some(idx),
+                via_env: true,
+            }),
+            None => Ok(RequestedBackend::Cpu),
+        },
         BackendArg::Vulkan => {
-            if !backend_available(Backend::Vulkan) {
-                return Err(
-                    "vulkan backend requested, but no Vulkan device is available in this build"
-                        .into(),
-                );
-            }
-            let devs = devices();
-            let vk_devs: Vec<(usize, &Device)> = devs
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.kind.eq_ignore_ascii_case("vulkan"))
-                .collect();
-            if let Some(idx) = pick_fitting_gpu_index(vk_devs.iter().copied(), needed) {
-                let dev = devs[idx].clone();
-                let before_free = dev.memory_free;
-                return Ok((
-                    ModelOptions {
-                        backend: Backend::Vulkan,
-                        device: Some(dev),
-                        ..Default::default()
-                    },
-                    Some(before_free),
-                ));
-            }
-            let max_free_mb = vk_devs
-                .iter()
-                .map(|(_, d)| d.memory_free)
-                .max()
-                .unwrap_or(0)
-                / (1024 * 1024);
-            eprintln!(
-                "runner: Vulkan free memory ({max_free_mb} MB) < 1.2x model size ({need_mb} MB); loading on CPU"
-            );
-            Ok((
-                ModelOptions {
+            let device_index = parse_vulkan_device_env(vulkan_device_env)?;
+            Ok(RequestedBackend::Vulkan {
+                device_index,
+                via_env: device_index.is_some(),
+            })
+        }
+    }
+}
+
+fn has_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+/// Returns `Some(reason)` if a Vulkan device is a CPU/software/virtual renderer
+/// rather than actual GPU hardware.
+fn software_vulkan_reason(meta: DeviceMeta<'_>) -> Option<&'static str> {
+    if !meta.kind.eq_ignore_ascii_case("vulkan") {
+        return Some("device is not a Vulkan backend device");
+    }
+    match meta.device_type {
+        DeviceType::Gpu | DeviceType::Igpu => {}
+        DeviceType::Cpu => return Some("Vulkan device reports CPU device type"),
+        DeviceType::Accel => return Some("Vulkan device reports host accelerator type, not GPU"),
+        DeviceType::Unknown => return Some("Vulkan device reports unknown device type"),
+    }
+    let combined = format!("{} {}", meta.name, meta.description).to_ascii_lowercase();
+    const SOFTWARE_SUBSTRINGS: &[(&str, &str)] = &[
+        ("llvmpipe", "software renderer (llvmpipe)"),
+        ("lavapipe", "software renderer (lavapipe)"),
+        ("swiftshader", "software renderer (SwiftShader)"),
+        ("softpipe", "software renderer (softpipe)"),
+        (
+            "microsoft basic render",
+            "software renderer (Microsoft Basic Render Driver)",
+        ),
+        ("software", "software renderer"),
+        ("paravirtual", "paravirtualized renderer"),
+        ("virtio", "virtualized renderer (virtio)"),
+        ("svga3d", "virtualized renderer (SVGA3D)"),
+        ("emulated", "emulated renderer"),
+    ];
+    for &(needle, reason) in SOFTWARE_SUBSTRINGS {
+        if combined.contains(needle) {
+            return Some(reason);
+        }
+    }
+    if has_ascii_word(&combined, "cpu") {
+        return Some("CPU-based Vulkan renderer");
+    }
+    if has_ascii_word(&combined, "warp") {
+        return Some("software renderer (WARP)");
+    }
+    None
+}
+
+fn device_display_label(meta: DeviceMeta<'_>) -> &str {
+    if !meta.description.is_empty() {
+        meta.description
+    } else if !meta.name.is_empty() {
+        meta.name
+    } else {
+        "unknown"
+    }
+}
+
+fn device_type_str(dt: DeviceType) -> &'static str {
+    match dt {
+        DeviceType::Gpu => "gpu",
+        DeviceType::Igpu => "igpu",
+        DeviceType::Cpu => "cpu",
+        DeviceType::Accel => "accel",
+        DeviceType::Unknown => "unknown",
+    }
+}
+
+fn format_vulkan_device_list(vk_devs: &[(usize, DeviceMeta<'_>)]) -> String {
+    vk_devs
+        .iter()
+        .enumerate()
+        .map(|(vk_idx, (_, d))| {
+            let suffix = software_vulkan_reason(*d)
+                .map(|r| format!(" [rejected: {r}]"))
+                .unwrap_or_default();
+            format!(
+                "{vk_idx}: {} ({}, {} MB free){suffix}",
+                d.name,
+                device_display_label(*d),
+                d.memory_free / (1024 * 1024)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Select a hardware Vulkan device from `all_devices`.
+///
+/// Returns `Ok((all_devices_index, vulkan_device_index))` or a clear,
+/// fail-closed error (never falling back to CPU or software Vulkan).
+fn select_vulkan_device_index(
+    all_devices: &[DeviceMeta<'_>],
+    vulkan_compiled: bool,
+    vulkan_available: bool,
+    requested_index: Option<usize>,
+    via_env: bool,
+    model_size_bytes: u64,
+) -> Result<(usize, usize), String> {
+    let request_desc = match (requested_index, via_env) {
+        (Some(idx), true) => format!("Vulkan device {idx} requested via {VULKAN_DEVICE_ENV}={idx}"),
+        (Some(idx), false) => format!("Vulkan device {idx} requested"),
+        (None, _) => "Vulkan backend requested".to_string(),
+    };
+
+    if !vulkan_compiled {
+        return Err(format!(
+            "{request_desc}, but this runner was built without Vulkan support \
+             (rebuild melstride-runner-transcribe with --features vulkan); refusing CPU fallback"
+        ));
+    }
+
+    let vk_devs: Vec<(usize, DeviceMeta<'_>)> = all_devices
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, d)| d.kind.eq_ignore_ascii_case("vulkan"))
+        .collect();
+
+    if !vulkan_available || vk_devs.is_empty() {
+        return Err(format!(
+            "{request_desc}, but no hardware Vulkan device is available \
+             (Vulkan driver/hardware missing or only software/CPU Vulkan renderers present); \
+             refusing CPU fallback"
+        ));
+    }
+
+    let needed = required_vram_bytes(model_size_bytes);
+    let need_mb = needed.div_ceil(1024 * 1024);
+
+    if let Some(vk_idx) = requested_index {
+        let Some(&(all_idx, dev)) = vk_devs.get(vk_idx) else {
+            return Err(format!(
+                "{request_desc}, but index {vk_idx} is out of range (found {} Vulkan device(s): [{}]); \
+                 refusing CPU fallback",
+                vk_devs.len(),
+                format_vulkan_device_list(&vk_devs)
+            ));
+        };
+        if let Some(reason) = software_vulkan_reason(dev) {
+            return Err(format!(
+                "{request_desc}, but Vulkan device {vk_idx} ('{}') is not hardware Vulkan ({reason}); \
+                 refusing software/CPU fallback",
+                device_display_label(dev)
+            ));
+        }
+        if dev.memory_free < needed {
+            let free_mb = dev.memory_free / (1024 * 1024);
+            return Err(format!(
+                "{request_desc}, but Vulkan device {vk_idx} ('{}') has insufficient free VRAM \
+                 ({free_mb} MB available, need at least {need_mb} MB for 1.2x model size); \
+                 refusing CPU fallback",
+                device_display_label(dev)
+            ));
+        }
+        return Ok((all_idx, vk_idx));
+    }
+
+    // `--backend vulkan` without explicit `MELSTRIDE_VULKAN_DEVICE`: select
+    // the hardware Vulkan device with the most free VRAM that fits, failing
+    // clearly if only software renderers exist or none have enough VRAM.
+    let hw_vk_devs: Vec<(usize, usize, DeviceMeta<'_>)> = vk_devs
+        .iter()
+        .enumerate()
+        .filter_map(|(vk_idx, &(all_idx, dev))| {
+            software_vulkan_reason(dev)
+                .is_none()
+                .then_some((all_idx, vk_idx, dev))
+        })
+        .collect();
+
+    if hw_vk_devs.is_empty() {
+        return Err(format!(
+            "{request_desc}, but only software/non-hardware Vulkan device(s) were found: [{}]; \
+             refusing software/CPU fallback",
+            format_vulkan_device_list(&vk_devs)
+        ));
+    }
+
+    if let Some((all_idx, vk_idx, _)) = hw_vk_devs
+        .iter()
+        .copied()
+        .filter(|(_, _, d)| d.memory_free >= needed)
+        .max_by_key(|(_, _, d)| d.memory_free)
+    {
+        return Ok((all_idx, vk_idx));
+    }
+
+    let max_free_mb = hw_vk_devs
+        .iter()
+        .map(|(_, _, d)| d.memory_free)
+        .max()
+        .unwrap_or(0)
+        / (1024 * 1024);
+    Err(format!(
+        "{request_desc}, but no hardware Vulkan device has enough free VRAM \
+         (max {max_free_mb} MB available, need at least {need_mb} MB for 1.2x model size); \
+         refusing CPU fallback"
+    ))
+}
+
+/// Parse a ggml/transcribe.cpp Vulkan backend or device name:
+/// - `"vulkan"` (case-insensitive) -> `Ok(None)`
+/// - `"Vulkan<N>"` (case-insensitive, canonical base-10 non-negative integer) -> `Ok(Some(N))`
+/// - anything else (CPU, Metal, CUDA, leading zeros like `"Vulkan00"`, signs,
+///   whitespace, trailing garbage, overflow) -> `Err(())`.
+fn parse_vulkan_backend_index(raw: &str) -> Result<Option<usize>, ()> {
+    let bytes = raw.as_bytes();
+    const PREFIX: &[u8] = b"vulkan";
+    if bytes.len() < PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return Err(());
+    }
+    let suffix = &raw[PREFIX.len()..];
+    if suffix.is_empty() {
+        return Ok(None);
+    }
+    if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    if suffix.len() > 1 && suffix.starts_with('0') {
+        return Err(());
+    }
+    suffix.parse::<usize>().map(Some).map_err(|_| ())
+}
+
+/// Normalize `transcribe.cpp`'s primary backend string to the canonical backend
+/// identifier used in `ReadyOk` and `runner: backend_selected` (e.g. `"Vulkan0"` -> `"vulkan"`).
+fn canonical_backend_name(raw_backend: &str) -> String {
+    if parse_vulkan_backend_index(raw_backend).is_ok() {
+        "vulkan".to_string()
+    } else {
+        raw_backend.to_ascii_lowercase()
+    }
+}
+
+fn verify_loaded_vulkan_model(
+    actual_backend: &str,
+    loaded_device: Option<DeviceMeta<'_>>,
+    expected_device_matches: bool,
+    requested_vk_idx: usize,
+) -> Result<(), String> {
+    match parse_vulkan_backend_index(actual_backend) {
+        Ok(Some(idx)) if idx != requested_vk_idx => {
+            return Err(format!(
+                "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp loaded the \
+                 model on backend '{actual_backend}' (Vulkan device {idx}); refusing wrong-device \
+                 fallback"
+            ));
+        }
+        Ok(Some(_) | None) => {}
+        Err(()) => {
+            return Err(format!(
+                "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp loaded the \
+                 model on backend '{actual_backend}' instead of Vulkan; refusing CPU/non-Vulkan \
+                 fallback"
+            ));
+        }
+    }
+    let Some(dev) = loaded_device else {
+        return Err(format!(
+            "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp reported no resolved \
+             compute device; refusing unverified fallback"
+        ));
+    };
+    if let Some(reason) = software_vulkan_reason(dev) {
+        return Err(format!(
+            "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp bound non-hardware \
+             device '{}' ({reason}); refusing software/CPU fallback",
+            device_display_label(dev)
+        ));
+    }
+    match parse_vulkan_backend_index(dev.name) {
+        Ok(Some(idx)) if idx == requested_vk_idx => {}
+        _ => {
+            return Err(format!(
+                "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp bound device \
+                 '{}' ('{}') instead of Vulkan{requested_vk_idx}; refusing wrong-device fallback",
+                dev.name,
+                device_display_label(dev)
+            ));
+        }
+    }
+    if !expected_device_matches {
+        return Err(format!(
+            "Vulkan device {requested_vk_idx} was requested, but transcribe.cpp bound a different \
+             device ('{}'); refusing fallback",
+            device_display_label(dev)
+        ));
+    }
+    Ok(())
+}
+
+fn format_backend_selected_marker(
+    backend: &str,
+    device_index: Option<usize>,
+    device_name: &str,
+    device: &str,
+    device_type: &str,
+    hardware_gpu: bool,
+    vram_mb: u64,
+) -> String {
+    let payload = serde_json::json!({
+        "backend": backend,
+        "device_index": device_index,
+        "device_name": device_name,
+        "device": device,
+        "device_type": device_type,
+        "hardware_gpu": hardware_gpu,
+        "vram_mb": vram_mb,
+    });
+    format!("{BACKEND_SELECTED_PREFIX}{payload}")
+}
+
+fn emit_backend_selected_marker(
+    backend: &str,
+    device_index: Option<usize>,
+    device_name: &str,
+    device: &str,
+    device_type: &str,
+    hardware_gpu: bool,
+    vram_mb: u64,
+) {
+    let line = format_backend_selected_marker(
+        backend,
+        device_index,
+        device_name,
+        device,
+        device_type,
+        hardware_gpu,
+        vram_mb,
+    );
+    eprintln!("{line}");
+    let _ = io::stderr().flush();
+}
+
+/// Initialize the allowed `transcribe.cpp` backend mask and build `ModelOptions`.
+///
+/// Default CPU runs lock `transcribe.cpp` to `BackendMask::CPU` so Vulkan
+/// drivers are never loaded unless explicitly requested. Explicit Vulkan runs
+/// require actual hardware Vulkan and never fall back to CPU.
+fn select_backend(
+    requested: RequestedBackend,
+    model_size_bytes: u64,
+) -> Result<SelectedBackend, String> {
+    match requested {
+        RequestedBackend::Cpu => {
+            init_backends_with(None::<&Path>, BackendMask::CPU)
+                .map_err(|e| format!("failed to initialize CPU backend: {e}"))?;
+            Ok(SelectedBackend::Cpu {
+                opts: ModelOptions {
                     backend: Backend::Cpu,
                     ..Default::default()
                 },
-                None,
-            ))
+            })
+        }
+        RequestedBackend::Vulkan {
+            device_index,
+            via_env,
+        } => {
+            if !cfg!(feature = "vulkan") {
+                select_vulkan_device_index(
+                    &[],
+                    false,
+                    false,
+                    device_index,
+                    via_env,
+                    model_size_bytes,
+                )?;
+                unreachable!("select_vulkan_device_index always errors when vulkan_compiled=false");
+            }
+            init_backends_with(None::<&Path>, BackendMask::for_backend(Backend::Vulkan)).map_err(
+                |e| {
+                    format!(
+                        "failed to initialize Vulkan backend: {e}; refusing CPU fallback \
+                         (check Vulkan GPU drivers or unset {VULKAN_DEVICE_ENV} to use CPU)"
+                    )
+                },
+            )?;
+            let devs = devices();
+            let metas: Vec<DeviceMeta<'_>> = devs.iter().map(DeviceMeta::from).collect();
+            let (all_idx, vk_idx) = select_vulkan_device_index(
+                &metas,
+                true,
+                backend_available(Backend::Vulkan),
+                device_index,
+                via_env,
+                model_size_bytes,
+            )?;
+            let selected_dev = devs[all_idx].clone();
+            let free_before = selected_dev.memory_free;
+            Ok(SelectedBackend::Vulkan {
+                opts: ModelOptions {
+                    backend: Backend::Vulkan,
+                    device: Some(selected_dev.clone()),
+                    ..Default::default()
+                },
+                device: selected_dev,
+                device_index: vk_idx,
+                free_before,
+            })
         }
     }
 }
@@ -1302,13 +1706,32 @@ fn load_real_engine(
     args: &Args,
     cancel: &CancelSignal,
 ) -> Result<(Engine, ReadyOk), String> {
+    let requested =
+        resolve_backend_request(args.backend, std::env::var_os(VULKAN_DEVICE_ENV).as_deref())?;
     let meta = std::fs::metadata(model_path)
         .map_err(|e| format!("cannot read model {}: {e}", model_path.display()))?;
-    let (model_opts, gpu_free_before) = choose_model_options(args.backend, meta.len())?;
+    let selected = select_backend(requested, meta.len())?;
 
     let load_start = Instant::now();
-    let model = Model::load_with(model_path, &model_opts)
+    let model = Model::load_with(model_path, selected.model_options())
         .map_err(|e| format!("failed to load model {}: {e}", model_path.display()))?;
+    if let SelectedBackend::Vulkan {
+        device: expected_dev,
+        device_index,
+        ..
+    } = &selected
+    {
+        let actual_backend = model.backend();
+        let loaded_dev = model.device().ok();
+        let matches_expected = loaded_dev.as_ref().is_some_and(|d| d == expected_dev);
+        verify_loaded_vulkan_model(
+            &actual_backend,
+            loaded_dev.as_ref().map(DeviceMeta::from),
+            matches_expected,
+            *device_index,
+        )?;
+    }
+
     let n_threads = i32::try_from(args.threads).unwrap_or(0);
     let mut session = model
         .session_with(&SessionOptions {
@@ -1342,25 +1765,63 @@ fn load_real_engine(
         format!("{arch}-{variant_raw}")
     };
 
-    let backend = model.backend().to_ascii_lowercase();
+    let raw_backend = model.backend();
     let device_info = model.device().ok();
+    if let SelectedBackend::Vulkan {
+        device: expected_dev,
+        device_index,
+        ..
+    } = &selected
+    {
+        let matches_expected = device_info.as_ref().is_some_and(|d| d == expected_dev);
+        verify_loaded_vulkan_model(
+            &raw_backend,
+            device_info.as_ref().map(DeviceMeta::from),
+            matches_expected,
+            *device_index,
+        )?;
+    }
+    let backend = canonical_backend_name(&raw_backend);
+
+    let device_name = device_info
+        .as_ref()
+        .map(|d| d.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| backend.clone());
     let device = device_info
         .as_ref()
-        .map(|d| {
-            if !d.description.is_empty() {
-                d.description.clone()
-            } else {
-                d.name.clone()
-            }
-        })
+        .map(|d| device_display_label(DeviceMeta::from(d)).to_string())
         .unwrap_or_else(|| backend.clone());
+    let device_type = device_info
+        .as_ref()
+        .map(|d| device_type_str(d.device_type))
+        .unwrap_or(if backend == "cpu" { "cpu" } else { "unknown" });
 
-    let vram_mb = match (gpu_free_before, device_info.as_ref()) {
-        (Some(before), Some(dev)) if backend != "cpu" => {
-            before.saturating_sub(dev.memory_free) / (1024 * 1024)
-        }
-        _ => 0,
+    let (device_index, hardware_gpu, vram_mb) = match (&selected, device_info.as_ref()) {
+        (
+            SelectedBackend::Vulkan {
+                device_index,
+                free_before,
+                ..
+            },
+            Some(dev),
+        ) => (
+            Some(*device_index),
+            true,
+            free_before.saturating_sub(dev.memory_free) / (1024 * 1024),
+        ),
+        _ => (None, false, 0),
     };
+
+    emit_backend_selected_marker(
+        &backend,
+        device_index,
+        &device_name,
+        &device,
+        device_type,
+        hardware_gpu,
+        vram_mb,
+    );
 
     let can_force_language =
         supports_forced_language(&arch, &caps.languages, caps.supports_language_detect);
@@ -1407,10 +1868,33 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
             let _ = io::stdout().flush();
             emit_fake_c_stdout(c"stray C stdout noise during fake startup");
         }
-        let backend = match args.backend {
-            BackendArg::Auto | BackendArg::Cpu => "cpu",
-            BackendArg::Vulkan => "vulkan",
+        let requested =
+            resolve_backend_request(args.backend, std::env::var_os(VULKAN_DEVICE_ENV).as_deref())?;
+        let (backend, device_index, device_name, device, device_type) = match requested {
+            RequestedBackend::Cpu => (
+                "cpu",
+                None,
+                "fake-device".to_string(),
+                "fake-device".to_string(),
+                "cpu",
+            ),
+            RequestedBackend::Vulkan { device_index, .. } => {
+                let (name, label) = match device_index {
+                    Some(idx) => (format!("fake-vulkan{idx}"), format!("fake-vulkan:{idx}")),
+                    None => ("fake-vulkan".to_string(), "fake-device".to_string()),
+                };
+                ("vulkan", device_index, name, label, "fake")
+            }
         };
+        emit_backend_selected_marker(
+            backend,
+            device_index,
+            &device_name,
+            &device,
+            device_type,
+            false,
+            0,
+        );
         let can_force_language = !args.fake_no_force_language;
         let supports_streaming = args.fake_streaming && !args.fake_legacy_ready;
         let detect_language = args
@@ -1421,7 +1905,7 @@ fn init_engine(args: &Args, cancel: &CancelSignal) -> Result<(Engine, ReadyOk), 
             protocol: args.fake_protocol,
             variant: "fake".into(),
             backend: backend.into(),
-            device: "fake-device".into(),
+            device,
             threads: args.threads,
             languages: Vec::new(),
             can_force_language,
@@ -2533,5 +3017,448 @@ mod tests {
         let inbox = st.streams.get(&2).unwrap();
         assert!(inbox.chunks.is_empty());
         assert_eq!(inbox.failed_by_reader, Some(err));
+    }
+
+    fn meta<'a>(
+        name: &'a str,
+        description: &'a str,
+        kind: &'a str,
+        device_type: DeviceType,
+        memory_free_mb: u64,
+    ) -> DeviceMeta<'a> {
+        DeviceMeta {
+            name,
+            description,
+            kind,
+            device_type,
+            memory_free: memory_free_mb * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn parse_vulkan_device_env_accepts_non_negative_integers_and_rejects_invalid() {
+        assert_eq!(parse_vulkan_device_env(None).unwrap(), None);
+        assert_eq!(parse_vulkan_device_env(Some(OsStr::new(""))).unwrap(), None);
+        assert_eq!(
+            parse_vulkan_device_env(Some(OsStr::new("0"))).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_vulkan_device_env(Some(OsStr::new("2"))).unwrap(),
+            Some(2)
+        );
+        for bad in ["-1", "abc", "0,1", " 0", "0 ", "+0", "0x0", "1.0", " "] {
+            let err = parse_vulkan_device_env(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                err.contains(VULKAN_DEVICE_ENV) && err.contains(bad),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_backend_request_preserves_cpu_default_and_honors_explicit_opt_in() {
+        // Default (--backend auto, unset/empty env) stays CPU even in Vulkan builds.
+        assert_eq!(
+            resolve_backend_request(BackendArg::Auto, None).unwrap(),
+            RequestedBackend::Cpu
+        );
+        assert_eq!(
+            resolve_backend_request(BackendArg::Auto, Some(OsStr::new(""))).unwrap(),
+            RequestedBackend::Cpu
+        );
+        // Explicit opt-in via MELSTRIDE_VULKAN_DEVICE=0 with default --backend auto.
+        assert_eq!(
+            resolve_backend_request(BackendArg::Auto, Some(OsStr::new("0"))).unwrap(),
+            RequestedBackend::Vulkan {
+                device_index: Some(0),
+                via_env: true,
+            }
+        );
+        // Explicit --backend cpu wins over MELSTRIDE_VULKAN_DEVICE.
+        assert_eq!(
+            resolve_backend_request(BackendArg::Cpu, Some(OsStr::new("0"))).unwrap(),
+            RequestedBackend::Cpu
+        );
+        // Explicit --backend vulkan with or without env.
+        assert_eq!(
+            resolve_backend_request(BackendArg::Vulkan, None).unwrap(),
+            RequestedBackend::Vulkan {
+                device_index: None,
+                via_env: false,
+            }
+        );
+        assert_eq!(
+            resolve_backend_request(BackendArg::Vulkan, Some(OsStr::new("1"))).unwrap(),
+            RequestedBackend::Vulkan {
+                device_index: Some(1),
+                via_env: true,
+            }
+        );
+        // Invalid env fails under auto and vulkan.
+        assert!(resolve_backend_request(BackendArg::Auto, Some(OsStr::new("bad"))).is_err());
+        assert!(resolve_backend_request(BackendArg::Vulkan, Some(OsStr::new("-1"))).is_err());
+    }
+
+    #[test]
+    fn software_vulkan_reason_accepts_hardware_gpus_and_rejects_software_or_cpu() {
+        let hardware = [
+            meta(
+                "Vulkan0",
+                "Intel(R) Iris(R) Xe Graphics (ADL GT2)",
+                "vulkan",
+                DeviceType::Igpu,
+                4096,
+            ),
+            meta(
+                "Vulkan0",
+                "NVIDIA GeForce RTX 3060",
+                "vulkan",
+                DeviceType::Gpu,
+                12288,
+            ),
+            meta(
+                "Vulkan1",
+                "AMD Radeon RX 6700 XT (RADV NAVI22)",
+                "vulkan",
+                DeviceType::Gpu,
+                12288,
+            ),
+            meta(
+                "Vulkan0",
+                "AMD Radeon Graphics (RADV RENOIR)",
+                "vulkan",
+                DeviceType::Igpu,
+                4096,
+            ),
+        ];
+        for dev in hardware {
+            assert_eq!(
+                software_vulkan_reason(dev),
+                None,
+                "unexpectedly rejected hardware GPU: {dev:?}"
+            );
+        }
+
+        let rejected = [
+            meta(
+                "Vulkan0",
+                "llvmpipe (LLVM 15.0.7, 256 bits)",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta("Vulkan0", "Lavapipe", "vulkan", DeviceType::Gpu, 8192),
+            meta(
+                "Vulkan0",
+                "SwiftShader Device (Subzero)",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "Microsoft Basic Render Driver",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "Microsoft Direct3D12 (WARP)",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta("Vulkan0", "Mesa softpipe", "vulkan", DeviceType::Gpu, 8192),
+            meta(
+                "Vulkan0",
+                "virtio-gpu Venus",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "Vulkan CPU Renderer",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "NVIDIA GeForce RTX 3060",
+                "vulkan",
+                DeviceType::Cpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "Unknown Accel",
+                "vulkan",
+                DeviceType::Accel,
+                8192,
+            ),
+            meta("CPU", "CPU", "cpu", DeviceType::Cpu, 16384),
+        ];
+        for dev in rejected {
+            assert!(
+                software_vulkan_reason(dev).is_some(),
+                "must reject software/non-GPU device: {dev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_vulkan_device_index_enforces_hardware_index_vram_and_no_cpu_fallback() {
+        let model_bytes = 500 * 1024 * 1024; // needs 600 MB free
+        let devs = [
+            meta("CPU", "CPU", "cpu", DeviceType::Cpu, 16384),
+            meta(
+                "Vulkan0",
+                "Intel(R) Iris(R) Xe Graphics (ADL GT2)",
+                "vulkan",
+                DeviceType::Igpu,
+                4096,
+            ),
+            meta(
+                "Vulkan1",
+                "llvmpipe (LLVM 15.0.7, 256 bits)",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan2",
+                "NVIDIA GeForce RTX 4060",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+        ];
+
+        // Vulkan index 0 selects devs[1] (skipping CPU at devs[0]).
+        assert_eq!(
+            select_vulkan_device_index(&devs, true, true, Some(0), true, model_bytes).unwrap(),
+            (1, 0)
+        );
+        // Vulkan index 2 selects devs[3].
+        assert_eq!(
+            select_vulkan_device_index(&devs, true, true, Some(2), true, model_bytes).unwrap(),
+            (3, 2)
+        );
+        // Vulkan index 1 (llvmpipe) fails clearly instead of jumping or falling back.
+        let err =
+            select_vulkan_device_index(&devs, true, true, Some(1), true, model_bytes).unwrap_err();
+        assert!(
+            err.contains("llvmpipe") && err.contains("fallback"),
+            "{err}"
+        );
+
+        // Out-of-range index fails clearly and lists available devices.
+        let err =
+            select_vulkan_device_index(&devs, true, true, Some(9), true, model_bytes).unwrap_err();
+        assert!(
+            err.contains("out of range") && err.contains("Vulkan0"),
+            "{err}"
+        );
+
+        // Insufficient VRAM fails clearly rather than falling back to CPU.
+        let huge_model = 4 * 1024 * 1024 * 1024; // needs 4.8 GiB > 4096 MiB on Vulkan0
+        let err =
+            select_vulkan_device_index(&devs, true, true, Some(0), true, huge_model).unwrap_err();
+        assert!(
+            err.contains("insufficient free VRAM") && err.contains("refusing CPU fallback"),
+            "{err}"
+        );
+
+        // Uncompiled Vulkan build fails clearly.
+        let err = select_vulkan_device_index(&devs, false, false, Some(0), true, model_bytes)
+            .unwrap_err();
+        assert!(err.contains("without Vulkan support"), "{err}");
+
+        // Unavailable runtime Vulkan fails clearly.
+        let err = select_vulkan_device_index(&devs[..1], true, false, Some(0), true, model_bytes)
+            .unwrap_err();
+        assert!(err.contains("no hardware Vulkan device"), "{err}");
+
+        // `--backend vulkan` without explicit index ignores software device and picks best hardware GPU.
+        assert_eq!(
+            select_vulkan_device_index(&devs, true, true, None, false, model_bytes).unwrap(),
+            (3, 2)
+        );
+
+        // `--backend vulkan` with ONLY software Vulkan fails clearly.
+        let sw_only = [devs[0], devs[2]];
+        let err =
+            select_vulkan_device_index(&sw_only, true, true, None, false, model_bytes).unwrap_err();
+        assert!(
+            err.contains("software") && err.contains("llvmpipe"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_vulkan_backend_index_and_canonical_name_handle_indexed_devices() {
+        assert_eq!(parse_vulkan_backend_index("vulkan"), Ok(None));
+        assert_eq!(parse_vulkan_backend_index("Vulkan"), Ok(None));
+        assert_eq!(parse_vulkan_backend_index("Vulkan0"), Ok(Some(0)));
+        assert_eq!(parse_vulkan_backend_index("vulkan0"), Ok(Some(0)));
+        assert_eq!(parse_vulkan_backend_index("VULKAN1"), Ok(Some(1)));
+        assert_eq!(parse_vulkan_backend_index("Vulkan12"), Ok(Some(12)));
+
+        for bad in [
+            "",
+            "cpu",
+            "CPU",
+            "metal",
+            "CUDA0",
+            "Vulkan00",
+            "Vulkan01",
+            "Vulkan-0",
+            "Vulkan+0",
+            "Vulkan0a",
+            "Vulkan 0",
+            "Vulkan0 ",
+            "Vulkan99999999999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_vulkan_backend_index(bad),
+                Err(()),
+                "must reject malformed/non-Vulkan backend {bad:?}"
+            );
+        }
+
+        assert_eq!(canonical_backend_name("Vulkan0"), "vulkan");
+        assert_eq!(canonical_backend_name("Vulkan1"), "vulkan");
+        assert_eq!(canonical_backend_name("vulkan"), "vulkan");
+        assert_eq!(canonical_backend_name("CPU"), "cpu");
+        assert_eq!(canonical_backend_name("Metal"), "metal");
+    }
+
+    #[test]
+    fn verify_loaded_vulkan_model_accepts_matching_indexed_device_and_rejects_wrong_or_software() {
+        let igpu0 = meta(
+            "Vulkan0",
+            "Intel(R) Iris(R) Xe Graphics (ADL GT2)",
+            "vulkan",
+            DeviceType::Igpu,
+            4096,
+        );
+        let dgpu0 = meta(
+            "Vulkan0",
+            "NVIDIA GeForce RTX 3060",
+            "vulkan",
+            DeviceType::Gpu,
+            8192,
+        );
+        let dgpu1 = meta(
+            "Vulkan1",
+            "AMD Radeon RX 6700 XT (RADV NAVI22)",
+            "vulkan",
+            DeviceType::Gpu,
+            12288,
+        );
+
+        // Real ggml_vulkan reports indexed "Vulkan<N>" for both model.backend() and device.name.
+        assert!(verify_loaded_vulkan_model("Vulkan0", Some(igpu0), true, 0).is_ok());
+        assert!(verify_loaded_vulkan_model("vulkan0", Some(dgpu0), true, 0).is_ok());
+        assert!(verify_loaded_vulkan_model("Vulkan1", Some(dgpu1), true, 1).is_ok());
+        // Generic unindexed "vulkan" backend is also accepted when device.name matches index.
+        assert!(verify_loaded_vulkan_model("vulkan", Some(dgpu0), true, 0).is_ok());
+
+        // Wrong indexed Vulkan backend or device name must be rejected.
+        let err = verify_loaded_vulkan_model("Vulkan1", Some(dgpu0), true, 0).unwrap_err();
+        assert!(
+            err.contains("Vulkan1") && err.contains("wrong-device"),
+            "{err}"
+        );
+        let err = verify_loaded_vulkan_model("Vulkan0", Some(dgpu1), true, 1).unwrap_err();
+        assert!(
+            err.contains("Vulkan0") && err.contains("wrong-device"),
+            "{err}"
+        );
+        let err = verify_loaded_vulkan_model("Vulkan0", Some(dgpu1), true, 0).unwrap_err();
+        assert!(err.contains("Vulkan1") && err.contains("Vulkan0"), "{err}");
+        let err = verify_loaded_vulkan_model("vulkan", Some(dgpu1), true, 0).unwrap_err();
+        assert!(err.contains("Vulkan1") && err.contains("Vulkan0"), "{err}");
+        let unindexed_dev = meta(
+            "Vulkan",
+            "NVIDIA GeForce RTX 3060",
+            "vulkan",
+            DeviceType::Gpu,
+            8192,
+        );
+        let err = verify_loaded_vulkan_model("Vulkan0", Some(unindexed_dev), true, 0).unwrap_err();
+        assert!(err.contains("Vulkan0"), "{err}");
+
+        // Malformed indexed backend strings must be rejected.
+        for bad in [
+            "Vulkan00", "Vulkan01", "Vulkan-0", "Vulkan0a", "cpu", "CPU", "",
+        ] {
+            let err = verify_loaded_vulkan_model(bad, Some(igpu0), true, 0).unwrap_err();
+            assert!(err.contains("fallback"), "bad={bad:?}: {err}");
+        }
+
+        let err = verify_loaded_vulkan_model("Vulkan0", None, false, 0).unwrap_err();
+        assert!(err.contains("no resolved"), "{err}");
+
+        let err = verify_loaded_vulkan_model("Vulkan0", Some(dgpu0), false, 0).unwrap_err();
+        assert!(err.contains("different device"), "{err}");
+
+        // Software / CPU / virtual renderers must still be rejected even with matching "Vulkan0".
+        for sw in [
+            meta(
+                "Vulkan0",
+                "llvmpipe (LLVM 15.0.7, 256 bits)",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta("Vulkan0", "Lavapipe", "vulkan", DeviceType::Gpu, 8192),
+            meta(
+                "Vulkan0",
+                "virtio-gpu Venus",
+                "vulkan",
+                DeviceType::Gpu,
+                8192,
+            ),
+            meta(
+                "Vulkan0",
+                "Intel(R) Iris(R) Xe Graphics (ADL GT2)",
+                "vulkan",
+                DeviceType::Cpu,
+                8192,
+            ),
+            meta("CPU", "CPU", "cpu", DeviceType::Cpu, 16384),
+        ] {
+            let err = verify_loaded_vulkan_model("Vulkan0", Some(sw), true, 0).unwrap_err();
+            assert!(err.contains("fallback"), "sw={sw:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn format_backend_selected_marker_emits_stable_single_line_json() {
+        let line = format_backend_selected_marker(
+            "vulkan",
+            Some(0),
+            "Vulkan0",
+            "Intel(R) Iris(R) Xe Graphics (ADL GT2)",
+            "igpu",
+            true,
+            812,
+        );
+        assert!(!line.contains('\n'));
+        let raw = line
+            .strip_prefix(BACKEND_SELECTED_PREFIX)
+            .expect("marker prefix");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid JSON");
+        assert_eq!(v["backend"], "vulkan");
+        assert_eq!(v["device_index"], 0);
+        assert_eq!(v["device_name"], "Vulkan0");
+        assert_eq!(v["device"], "Intel(R) Iris(R) Xe Graphics (ADL GT2)");
+        assert_eq!(v["device_type"], "igpu");
+        assert_eq!(v["hardware_gpu"], true);
+        assert_eq!(v["vram_mb"], 812);
     }
 }

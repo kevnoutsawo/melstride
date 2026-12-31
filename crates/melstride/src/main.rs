@@ -426,7 +426,8 @@ fn run(model: &str, file: &std::path::Path) -> Res {
     require_local_model(model)?;
     let audio = load_input(file)?;
     require_audio(&audio)?;
-    backend::ensure(backend::Backend::Transcribe, backend::Mode::Inference)?;
+    let transcribe_backend = backend::active_transcribe_backend()?;
+    backend::ensure(transcribe_backend, backend::Mode::Inference)?;
     let audio_secs = audio.duration_secs();
     let rt = tokio::runtime::Runtime::new()?;
     let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1000.0;
@@ -833,5 +834,24 @@ mod tests {
         let w = BenchSample::from_timing("load;dur=0.0, queue;dur=0.0, asr;dur=1250.0", 1251.5);
         assert!(!w.has_runner_stages());
         assert!(w.engine_overhead().is_none());
+    }
+
+    #[test]
+    fn backend_install_parses_transcribe_and_transcribe_vulkan() {
+        for (arg, expected) in [
+            ("transcribe", backend::Backend::Transcribe),
+            ("transcribe-vulkan", backend::Backend::TranscribeVulkan),
+            ("llama", backend::Backend::Llama),
+            ("onnx", backend::Backend::Onnx),
+            ("onnxruntime", backend::Backend::OnnxRuntime),
+        ] {
+            let cli = Cli::try_parse_from(["melstride", "backend", "install", arg]).unwrap();
+            match cli.cmd {
+                Some(Cmd::Backend {
+                    command: backend::Command::Install { backend },
+                }) => assert_eq!(backend, expected),
+                _ => panic!("expected backend install {arg}"),
+            }
+        }
     }
 }

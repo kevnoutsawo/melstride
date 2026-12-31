@@ -7,12 +7,19 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::runner::{RunnerSpawnOptions, TRANSCRIBE_RUNNER_BIN, runner_binary_path};
+use crate::runner::{
+    RunnerSpawnOptions, TRANSCRIBE_RUNNER_BIN, TranscribeRunnerSelection,
+    resolve_transcribe_runner, runner_binary_path,
+};
 use serde_json::Value;
 
 /// Called once per model load on a blocking worker. Explicit threads take precedence.
 pub(crate) fn apply(opts: &mut RunnerSpawnOptions, model: &Path, automatic: bool) {
-    if !automatic || opts.backend == "vulkan" || std::env::var_os(PROFILE_ENV).is_none() {
+    let cpu_selected = matches!(
+        resolve_transcribe_runner(&opts.backend),
+        Ok(TranscribeRunnerSelection::Cpu)
+    );
+    if !automatic || !cpu_selected || std::env::var_os(PROFILE_ENV).is_none() {
         return;
     }
     if let Ok(runner) = runner_binary_path(opts.runner_dir.as_deref(), TRANSCRIBE_RUNNER_BIN)

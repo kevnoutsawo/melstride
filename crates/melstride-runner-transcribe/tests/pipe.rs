@@ -752,3 +752,166 @@ fn fake_stream_unchanged_update_carries_no_snapshot_text() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+fn parse_backend_selected_marker(stderr: &str) -> serde_json::Value {
+    const PREFIX: &str = "runner: backend_selected ";
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(PREFIX))
+        .unwrap_or_else(|| panic!("missing `{PREFIX}` marker in stderr:\n{stderr}"));
+    serde_json::from_str(&line[PREFIX.len()..])
+        .unwrap_or_else(|e| panic!("invalid marker JSON ({e}) in line: {line}"))
+}
+
+#[test]
+fn fake_default_preserves_cpu_and_emits_backend_selected_stderr_marker() {
+    for env_val in [None, Some("")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_melstride-runner-transcribe"));
+        cmd.arg("--fake")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match env_val {
+            None => {
+                cmd.env_remove("MELSTRIDE_VULKAN_DEVICE");
+            }
+            Some(v) => {
+                cmd.env("MELSTRIDE_VULKAN_DEVICE", v);
+            }
+        }
+        let mut child = cmd.spawn().expect("spawn runner");
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let ready: ReadyMessage = read_json_frame(&mut stdout);
+        match ready {
+            ReadyMessage::Ok(ok) => {
+                assert_eq!(ok.backend, "cpu");
+                assert_eq!(ok.device, "fake-device");
+            }
+            other => panic!("expected ReadyMessage::Ok, got {other:?}"),
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let marker = parse_backend_selected_marker(&stderr);
+        assert_eq!(marker["backend"], "cpu");
+        assert!(marker["device_index"].is_null());
+        assert_eq!(marker["hardware_gpu"], false);
+    }
+}
+
+#[test]
+fn fake_vulkan_device_env_selects_index_and_explicit_cpu_overrides() {
+    // Opt-in via MELSTRIDE_VULKAN_DEVICE=0 with default --backend auto.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_melstride-runner-transcribe"))
+        .arg("--fake")
+        .env("MELSTRIDE_VULKAN_DEVICE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runner");
+    let stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    match read_json_frame::<ReadyMessage>(&mut stdout) {
+        ReadyMessage::Ok(ok) => {
+            assert_eq!(ok.backend, "vulkan");
+            assert_eq!(ok.device, "fake-vulkan:0");
+        }
+        other => panic!("expected ReadyMessage::Ok, got {other:?}"),
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let marker = parse_backend_selected_marker(&stderr);
+    assert_eq!(marker["backend"], "vulkan");
+    assert_eq!(marker["device_index"], 0);
+    assert_eq!(marker["device"], "fake-vulkan:0");
+    assert_eq!(marker["hardware_gpu"], false);
+
+    // Explicit --backend cpu ignores MELSTRIDE_VULKAN_DEVICE.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_melstride-runner-transcribe"))
+        .args(["--fake", "--backend", "cpu"])
+        .env("MELSTRIDE_VULKAN_DEVICE", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runner");
+    let stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    match read_json_frame::<ReadyMessage>(&mut stdout) {
+        ReadyMessage::Ok(ok) => assert_eq!(ok.backend, "cpu"),
+        other => panic!("expected ReadyMessage::Ok, got {other:?}"),
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn invalid_vulkan_device_env_fails_clearly_at_startup() {
+    for bad in ["-1", "abc", "0,1", " 0"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_melstride-runner-transcribe"))
+            .arg("--fake")
+            .env("MELSTRIDE_VULKAN_DEVICE", bad)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn runner");
+        let mut stdout = child.stdout.take().unwrap();
+        match read_json_frame::<ReadyMessage>(&mut stdout) {
+            ReadyMessage::Err { error } => {
+                assert!(
+                    error.contains("MELSTRIDE_VULKAN_DEVICE") && error.contains(bad),
+                    "unexpected error for {bad:?}: {error}"
+                );
+            }
+            other => panic!("expected ReadyMessage::Err for {bad:?}, got {other:?}"),
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+    }
+}
+
+#[test]
+fn real_mode_vulkan_env_without_hardware_or_feature_fails_clearly_without_cpu_fallback() {
+    let dummy_model =
+        std::env::temp_dir().join(format!("melstride-vk-dummy-{}.gguf", std::process::id()));
+    std::fs::write(&dummy_model, b"not-a-real-gguf").unwrap();
+
+    // Index 999 is guaranteed out of range even on Vulkan builds with real GPUs;
+    // on CPU-only builds, index 0 already fails with "built without Vulkan support".
+    let idx = if cfg!(feature = "vulkan") { "999" } else { "0" };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_melstride-runner-transcribe"))
+        .args(["--model", dummy_model.to_str().unwrap()])
+        .env("MELSTRIDE_VULKAN_DEVICE", idx)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn runner");
+    let mut stdout = child.stdout.take().unwrap();
+    let ready: ReadyMessage = read_json_frame(&mut stdout);
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&dummy_model);
+
+    assert!(!out.status.success());
+    match ready {
+        ReadyMessage::Err { error } => {
+            assert!(
+                error.contains("Vulkan") && error.contains("refusing CPU fallback"),
+                "expected clear Vulkan no-fallback error, got: {error}"
+            );
+            if !cfg!(feature = "vulkan") {
+                assert!(
+                    error.contains("without Vulkan support"),
+                    "expected uncompiled Vulkan message, got: {error}"
+                );
+            }
+        }
+        other => panic!("expected ReadyMessage::Err, got {other:?}"),
+    }
+}

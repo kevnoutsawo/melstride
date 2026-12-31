@@ -19,6 +19,10 @@ details are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
   (`melstride`) and the transcription runner (`melstride-runner-transcribe`).
   Install steps are in [RELEASE_NOTES.md](RELEASE_NOTES.md). Alpha.2 adds the
   18 experimental entries; the earlier `v0.1.0-alpha.1` does not contain them.
+- **Next (candidate, not published):** `v0.1.0-alpha.3` is being prepared with
+  an opt-in Vulkan GPU runner for Linux x64 and Windows x64. CPU stays the
+  default. Release files and hardware results are pending. See
+  [Opt-in Vulkan runner](#opt-in-vulkan-gpu-runner-alpha3-candidate).
 - **Tested hardware:** six of the 18 experimental entries were tried, on Linux
   CPU only (see below). Nothing is claimed for them on Windows, macOS or GPUs.
 - **Embedding:** the [`melstride`](https://crates.io/crates/melstride) Rust
@@ -64,7 +68,8 @@ Optional features, not needed for transcription:
 - [Voice activity detection](docs/VAD.md) for complete clips with the ONNX
   Runtime runner.
 
-Cloud runners and streaming VAD are not available. See the
+Cloud runners and streaming VAD are not available. Browser and mobile SDKs
+are later milestones. See the
 [roadmap](docs/ROADMAP.md).
 
 ## Models and experimental entries
@@ -94,6 +99,37 @@ has no streaming mode, and the HTTP server has no streaming transcription.
 Voxtral was **not realtime** on the tested CPU (first partial after 5.7 s on an
 11 s clip; it targets a GPU tier). Timings are in
 [STREAMING.md](docs/STREAMING.md#measured-timings-single-clip-i7-1255u-cpu).
+
+## Opt-in Vulkan GPU runner (alpha.3 candidate)
+
+Not in the published `v0.1.0-alpha.2` or its crate, which ignore
+`MELSTRIDE_VULKAN_DEVICE`. Candidate for `v0.1.0-alpha.3` on Linux x64 and
+Windows x64: a separate runner, `melstride-runner-transcribe-vulkan`
+(`.exe` on Windows), installed on request and selected only when you set
+`MELSTRIDE_VULKAN_DEVICE`. These commands need the alpha.3 release:
+
+```sh
+# Linux
+melstride backend install transcribe-vulkan
+MELSTRIDE_VULKAN_DEVICE=0 melstride run whisper:tiny speech.wav
+```
+
+```powershell
+# Windows PowerShell
+.\melstride.exe backend install transcribe-vulkan
+$env:MELSTRIDE_VULKAN_DEVICE = "0"
+.\melstride.exe run whisper:tiny speech.wav
+```
+
+Without the variable, CPU runs as before, `[daemon] runner_backend = "cpu"`
+forces CPU even with it set, and a CPU install never downloads the GPU runner.
+You supply the GPU driver and Vulkan loader (Windows: the vendor GPU driver and
+the Visual C++ Redistributable x64). With no hardware GPU, a bad index or a
+missing driver, the runner fails with an error instead of falling back to CPU.
+Status: the code is in source. Release files and checksums are pending. On
+Linux, Whisper Tiny and Parakeet transcripts matched CPU on real hardware with
+an earlier local development binary; release builds, Windows and speed are not
+tested. Details: [Backends](docs/BACKENDS.md#vulkan-gpu-runner-alpha3-candidate).
 
 ## Integrate with a coding agent
 

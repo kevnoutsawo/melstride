@@ -176,6 +176,7 @@ pub fn runner_spawn_options(
         std::thread::available_parallelism().map_or(hw.cpu_cores.max(1), |n| n.get() as u32);
     let (threads, tiny_threads) = cpu_threads(hw, dc.runner_threads, available);
     let backend = parse_runner_backend(&dc.runner_backend)?;
+    crate::runner::resolve_transcribe_runner(&backend)?;
     let runner_dir = {
         let d = dc.runner_dir.trim();
         (!d.is_empty()).then(|| PathBuf::from(d))

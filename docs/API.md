@@ -332,7 +332,7 @@ parallel = 1              # concurrent local inferences (they share the cores)
 max_upload_mb = 25
 memory_reserve_mb = 1024  # RAM kept free for the rest of the system
 runner_threads = 0        # 0 = auto (available cores and model-specific tuning)
-runner_backend = "auto"   # auto | cpu | vulkan
+runner_backend = "auto"   # auto | cpu | vulkan (auto: Vulkan runner only if MELSTRIDE_VULKAN_DEVICE is set; cpu forces CPU)
 runner_dir = ""           # empty = managed runner, then executable directory (never PATH)
 # preload = true          # off by default in both profiles
 

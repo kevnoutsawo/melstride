@@ -9,7 +9,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
-use melstride::runner::{RunnerTranscriber, TRANSCRIBE_RUNNER_BIN, runner_binary_path};
+use melstride::runner::{RunnerTranscriber, resolve_transcribe_runner, runner_binary_path};
 use melstride_core::MelstrideConfig;
 use melstride_core::capability::{Transcribe, TranscribeSession, TranscriptEvent};
 use melstride_models::{DownloadManager, HardwareProfiler, ModelRegistry, ModelRuntime};
@@ -56,7 +56,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let cfg = MelstrideConfig::load()?;
     let mut opts = melstride::serve::runner_spawn_options(&cfg, &HardwareProfiler::detect())?;
-    if opts.runner_dir.is_none() && runner_binary_path(None, TRANSCRIBE_RUNNER_BIN).is_err() {
+    let active_bin = resolve_transcribe_runner(&opts.backend)?.bin_name();
+    if opts.runner_dir.is_none() && runner_binary_path(None, active_bin).is_err() {
         // `cargo run --example` puts this exe in target/<profile>/examples/, the runner one level up.
         opts.runner_dir = std::env::current_exe()?
             .parent()

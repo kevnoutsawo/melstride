@@ -16,7 +16,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 TRANSCRIBE_V3 = "transcribe-x86-64-v3"
-RUNNERS = ("transcribe", TRANSCRIBE_V3, "transcribe-x86-64-v4", "llama", "onnx")
+# transcribe-vulkan is the opt-in GPU runner (baseline x86-64, selected only by
+# MELSTRIDE_VULKAN_DEVICE). It is an ordinary optional entry: a CPU install
+# never downloads it, because the engine installs one catalog key at a time.
+RUNNERS = (
+    "transcribe",
+    TRANSCRIBE_V3,
+    "transcribe-x86-64-v4",
+    "transcribe-vulkan",
+    "llama",
+    "onnx",
+)
 MAX_BYTES = 1 << 30  # The engine rejects binaries over 1 GiB.
 CHUNK_BYTES = 1 << 20
 MANIFEST = Path(__file__).resolve().parents[1] / "Cargo.toml"

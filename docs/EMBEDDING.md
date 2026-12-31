@@ -104,6 +104,28 @@ executable is `python` or `node`. See [backends](BACKENDS.md#locations-and-memor
 Source builds (`cargo build --locked --release -p melstride-runner-transcribe`)
 are for development only.
 
+### Optional Vulkan GPU runner (alpha.3 candidate)
+
+Candidate for `v0.1.0-alpha.3`; not in the published alpha.2 release or
+crate, which ignore `MELSTRIDE_VULKAN_DEVICE`. Setting
+`MELSTRIDE_VULKAN_DEVICE=<index>` in your process environment makes the SDK
+(Rust, C, Python, Node.js) use `melstride-runner-transcribe-vulkan` exclusively,
+with no CPU fallback; unset or empty keeps the CPU runner, and
+`runner_backend = "cpu"` forces it. The SDK forwards that variable (and
+`VK_ICD_FILENAMES`, `VK_DRIVER_FILES`) to the Vulkan runner only; other
+`MELSTRIDE_*` variables stay stripped.
+
+The SDK never downloads. Provision the Vulkan runner with
+`melstride backend install transcribe-vulkan` (same user and environment as
+your app), or copy it next to the CPU runner in your `runner_dir` (Linux x86-64
+and Windows x64 only). A missing binary, missing driver or loader, no hardware
+GPU, a software renderer or a bad index makes the load fail with an error that
+names the cause. Ship it only as an explicit user choice: your app must not
+require a GPU driver. On Windows, users need their GPU vendor's driver and the
+Visual C++ Redistributable (x64) (see below); the Vulkan SDK is not needed.
+Release files, and GPU tests of the release build, are pending. See
+[backends](BACKENDS.md#vulkan-gpu-runner-alpha3-candidate).
+
 ## Pre-pull the model
 
 Runtime calls never download. Run `melstride pull whisper:tiny` once at install

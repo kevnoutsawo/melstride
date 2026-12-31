@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Stage the Linux x86_64 CPU release files from already checked runners. Publishes nothing.
+# Stage the Linux x86_64 release files from already checked runners. Publishes nothing.
 # Usage: bash scripts/stage_release.sh RUNNER_DIR NEW_OUTPUT_DIR
-# The CLI is built last because it embeds the size and SHA-256 of both runners.
+# RUNNER_DIR holds melstride-runner-transcribe (baseline), -x86-64-v3 and the
+# opt-in -vulkan runner. The Vulkan runner is a separate catalog entry
+# (transcribe-vulkan): it is installed only on request, never by a CPU install.
+# The CLI is built last because it embeds the size and SHA-256 of every runner.
 set -euo pipefail
 
-tag=v0.1.0-alpha.2
+tag=v0.1.0-alpha.3
 base_url=https://github.com/kevnoutsawo/melstride/releases/download/$tag
 max_glibc=2.35
 
@@ -25,8 +28,13 @@ version=$(jq -r '.packages[] | select(.name == "melstride") | .version' <<<"$met
 for runner in "$runners"/melstride-runner-transcribe{,-x86-64-v3}; do
   bash scripts/package_transcribe.sh --verify "$runner"
 done
+# Kestrel exclusion, libvulkan.so.1 link, glibc ceiling and no builder paths.
+MAX_GLIBC=$max_glibc bash scripts/build_vulkan.sh --verify "$runners/melstride-runner-transcribe-vulkan"
+cpu_sum=$(sha256sum < "$runners/melstride-runner-transcribe")
+[[ $cpu_sum != "$(sha256sum < "$runners/melstride-runner-transcribe-vulkan")" ]] ||
+  die 'the Vulkan runner is identical to the CPU runner'
 mkdir -p -- "$out"
-install -m 755 -- "$runners"/melstride-runner-transcribe{,-x86-64-v3} "$out/"
+install -m 755 -- "$runners"/melstride-runner-transcribe{,-x86-64-v3,-vulkan} "$out/"
 install -m 644 -- LICENSE NOTICE "$out/"
 [[ -s THIRD_PARTY_NOTICES.md ]] || die 'missing or empty third-party notices'
 grep -Fq 'The Linux alpha runners exclude the Kestrel-derived Parakeet segmenter.' THIRD_PARTY_NOTICES.md ||
@@ -41,6 +49,9 @@ backup=$(mktemp)
 cp -- "$embedded" "$backup"
 trap 'cp -- "$backup" "$embedded"; rm -f -- "$backup"' EXIT
 python3 -B scripts/catalog.py "$out" --base-url "$base_url" > "$out/backends.json"
+# Exactly these entries, so a stray runner file can never ship in the catalog.
+jq -e '.[0].runners | keys == ["transcribe", "transcribe-vulkan", "transcribe-x86-64-v3"]' \
+  "$out/backends.json" >/dev/null || die 'catalog must list transcribe, transcribe-x86-64-v3 and transcribe-vulkan'
 cp -- "$out/backends.json" "$embedded"
 cargo build --locked --release -p melstride --bin melstride
 cli=$out/melstride

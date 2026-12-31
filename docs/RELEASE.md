@@ -1,6 +1,48 @@
 # Release checklist: manual alpha
 
-## Alpha.2
+## Alpha.3 (candidate)
+
+`v0.1.0-alpha.3` adds the opt-in Vulkan runner `melstride-runner-transcribe-vulkan`
+(`.exe` on Windows) for Linux x64 and Windows x64 on top of the alpha.2 file
+set. Release branches: `release/alpha-3`, then `release/verify-alpha-3`. The
+user text is [RELEASE_NOTES.md](../RELEASE_NOTES.md). Every item is open; none
+has been run. Stop at any failed check and record commit, hashes and results.
+
+- [ ] Version bump to `0.1.0-alpha.3` everywhere alpha.2 is pinned (workspace
+      `Cargo.toml` and lock files, `bindings/*`, workflow tags and asset
+      names, `scripts/stage_release.sh`, the README, `docs/EMBEDDING.md`,
+      `RELEASE_NOTES.md` install commands, `crates/*/README.md`).
+- [ ] Build the Vulkan runner as a baseline x86-64 binary with the Kestrel
+      exclusion: Linux with `scripts/build_vulkan.sh` (and `--verify`), Windows
+      with the equivalent native build. Run the existing Kestrel-exclusion
+      check on both.
+- [ ] Generate the catalogs with the pinned size and SHA-256 of the exact
+      uploaded bytes: Linux `scripts/stage_release.sh` (entries `transcribe`,
+      `transcribe-x86-64-v3`, `transcribe-vulkan`), Windows
+      `native_package.py --with-vulkan` (`backends-windows-x86_64.json`, runner
+      `.exe` and `.sha256` as separate assets). Both embed the catalog in the
+      CLI they build; the checked-in `crates/melstride/backends.json` stays
+      `[]` and must not be committed with release values. The CPU entries and
+      the Windows `.zip` contents must stay unchanged.
+- [ ] Opt-in checks: `backend install transcribe` and `pull` never fetch the
+      Vulkan runner; `MELSTRIDE_VULKAN_DEVICE` unset runs the CPU runner;
+      set, it runs only the Vulkan binary on `pull`, `run`, `serve` and the SDK;
+      a wrong index, no driver and a software renderer each fail clearly with
+      no CPU fallback.
+- [ ] Physical GPU runs on Linux and Windows (never `llvmpipe`/`lavapipe`) with
+      matched CPU vs Vulkan transcripts. Record the hardware and drivers. Do
+      not publish numbers that were not measured.
+- [ ] Regression: the alpha.2 checks below still pass for the CPU files on
+      every platform, including the glibc floor and the Windows archive
+      contents (CLI, CPU runner, notices).
+- [ ] No credential or build-path leaks in the new binaries, catalog or logs;
+      `MELSTRIDE_API_KEY` and other secrets still stripped from runner
+      environments.
+- [ ] Update `RELEASE_NOTES.md`: remove the "candidate" banner and fill
+      "Not verified yet" with what was actually checked.
+
+
+## Alpha.2 (published)
 
 `v0.1.0-alpha.2` reuses the alpha.1 file names with the new version: Linux x64
 files, a Windows x64 `.zip` and a macOS arm64 `.tar.gz`, all unsigned. The text

@@ -20,9 +20,11 @@ pub enum Command {
     Install { backend: Backend },
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Backend {
     Transcribe,
+    #[value(name = "transcribe-vulkan")]
+    TranscribeVulkan,
     Llama,
     Onnx,
     #[value(name = "onnxruntime")]
@@ -33,6 +35,7 @@ impl Backend {
     fn key(self) -> &'static str {
         match self {
             Self::Transcribe => "transcribe",
+            Self::TranscribeVulkan => "transcribe-vulkan",
             Self::Llama => "llama",
             Self::Onnx => "onnx",
             Self::OnnxRuntime => "onnxruntime",
@@ -52,6 +55,25 @@ impl Backend {
     }
 }
 
+fn check_backend_platform(backend: Backend, os: &str) -> Res {
+    if backend == Backend::TranscribeVulkan && os == "macos" {
+        return Err("transcribe-vulkan is not supported on macOS (CPU-only); \
+             supported platforms: linux/windows x86_64"
+            .into());
+    }
+    Ok(())
+}
+
+pub fn active_transcribe_backend() -> Result<Backend, Box<dyn std::error::Error + Send + Sync>> {
+    let cfg = MelstrideConfig::load()?;
+    match melstride::runner::resolve_transcribe_runner(&cfg.daemon.runner_backend)? {
+        melstride::runner::TranscribeRunnerSelection::Cpu => Ok(Backend::Transcribe),
+        melstride::runner::TranscribeRunnerSelection::Vulkan { .. } => {
+            Ok(Backend::TranscribeVulkan)
+        }
+    }
+}
+
 pub fn command(cmd: Command) -> Res {
     match cmd {
         Command::List => {
@@ -61,7 +83,12 @@ pub fn command(cmd: Command) -> Res {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
-            for b in [Backend::Transcribe, Backend::Llama, Backend::Onnx] {
+            let mut backends = vec![Backend::Transcribe];
+            if cfg!(not(target_os = "macos")) {
+                backends.push(Backend::TranscribeVulkan);
+            }
+            backends.extend([Backend::Llama, Backend::Onnx]);
+            for b in backends {
                 match runner_binary_path(b.override_dir()?.as_deref(), &b.binary()) {
                     Ok(path) => println!(
                         "{}  {} bytes  {}",
@@ -88,7 +115,7 @@ pub fn command(cmd: Command) -> Res {
 
 pub fn for_model(runtime: ModelRuntime) -> Res {
     match runtime {
-        ModelRuntime::TranscribeCpp => ensure(Backend::Transcribe, Mode::Pull),
+        ModelRuntime::TranscribeCpp => ensure(active_transcribe_backend()?, Mode::Pull),
         ModelRuntime::LlamaCpp => ensure(Backend::Llama, Mode::Pull),
         ModelRuntime::WhisperCpp => Err("legacy whisper.cpp is unsupported".into()),
     }
@@ -116,10 +143,8 @@ struct Package {
 const BUILTIN: &str = include_str!("../backends.json");
 
 impl Catalog {
-    fn matches_host(&self) -> bool {
-        self.engine == env!("CARGO_PKG_VERSION")
-            && self.os == std::env::consts::OS
-            && self.arch == std::env::consts::ARCH
+    fn matches(&self, engine: &str, os: &str, arch: &str) -> bool {
+        self.engine == engine && self.os == os && self.arch == arch
     }
 }
 
@@ -131,11 +156,25 @@ enum CatalogFile {
     Many(Vec<Catalog>),
 }
 
-fn select_catalog(json: &[u8]) -> serde_json::Result<Option<Catalog>> {
+fn select_catalog_for(
+    json: &[u8],
+    engine: &str,
+    os: &str,
+    arch: &str,
+) -> serde_json::Result<Option<Catalog>> {
     Ok(match serde_json::from_slice(json)? {
-        CatalogFile::One(c) => Some(c).filter(Catalog::matches_host),
-        CatalogFile::Many(entries) => entries.into_iter().find(Catalog::matches_host),
+        CatalogFile::One(c) => Some(c).filter(|c| c.matches(engine, os, arch)),
+        CatalogFile::Many(entries) => entries.into_iter().find(|c| c.matches(engine, os, arch)),
     })
+}
+
+fn select_catalog(json: &[u8]) -> serde_json::Result<Option<Catalog>> {
+    select_catalog_for(
+        json,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 fn catalog() -> Result<Option<Catalog>, Box<dyn std::error::Error + Send + Sync>> {
@@ -166,6 +205,7 @@ pub enum Mode {
 }
 
 pub fn ensure(backend: Backend, mode: Mode) -> Res {
+    check_backend_platform(backend, std::env::consts::OS)?;
     if matches!(backend, Backend::OnnxRuntime) {
         let target = runtime_path()?;
         if mode != Mode::Install && target.is_file() {
@@ -265,6 +305,13 @@ fn install_from_catalog(catalog: Option<&Catalog>, key: &str, target: &Path, mod
     else {
         if mode == Mode::Pull {
             return Ok(());
+        }
+        if key == "transcribe-vulkan" {
+            return Err(
+                "no transcribe-vulkan package for this platform; build from source, \
+                 set MELSTRIDE_BACKEND_CATALOG, or unset MELSTRIDE_VULKAN_DEVICE to use CPU"
+                    .into(),
+            );
         }
         return Err(format!(
             "no {key} package for this platform; build from source or set MELSTRIDE_BACKEND_CATALOG"
@@ -470,6 +517,7 @@ mod tests {
         const BASE: &str = "transcribe";
         const V3: &str = "transcribe-x86-64-v3";
         const V4: &str = "transcribe-x86-64-v4";
+        const VK: &str = "transcribe-vulkan";
         let pick = |keys: &[&str], key: &str, level: u8| {
             let runners: BTreeMap<String, Package> = keys
                 .iter()
@@ -484,8 +532,8 @@ mod tests {
                 .collect();
             select_package(&runners, key, level).map(|p| p.source.clone())
         };
-        let all = [BASE, V3, V4, "llama"];
-        let cases: [(&[&str], &str, u8, Option<&str>); 10] = [
+        let all = [BASE, V3, V4, VK, "llama"];
+        let cases: [(&[&str], &str, u8, Option<&str>); 16] = [
             (&all, BASE, 4, Some(V4)),
             (&all, BASE, 3, Some(V3)),
             (&all, BASE, 0, Some(BASE)),
@@ -494,6 +542,12 @@ mod tests {
             (&[BASE], BASE, 4, Some(BASE)),
             (&[V3, V4], BASE, 0, None),
             (&[V4], BASE, 3, None),
+            (&[VK], BASE, 4, None),
+            (&[VK], BASE, 0, None),
+            (&all, VK, 4, Some(VK)),
+            (&all, VK, 3, Some(VK)),
+            (&all, VK, 0, Some(VK)),
+            (&[BASE, V3, V4], VK, 4, None),
             (&all, "llama", 4, Some("llama")),
             (&[BASE, V3, V4], "llama", 4, None),
         ];
@@ -504,6 +558,92 @@ mod tests {
                 "{keys:?} {key} level {level}"
             );
         }
+    }
+
+    #[test]
+    fn catalog_matches_linux_and_windows_x86_64_vulkan_and_rejects_macos() {
+        let ver = env!("CARGO_PKG_VERSION");
+        let sha = "a".repeat(64);
+        let multi = serde_json::json!([
+            {
+                "engine": ver,
+                "os": "linux",
+                "arch": "x86_64",
+                "runners": {
+                    "transcribe": {
+                        "source": "https://example.com/linux/melstride-runner-transcribe",
+                        "sha256": sha,
+                        "bytes": 100
+                    },
+                    "transcribe-vulkan": {
+                        "source": "https://example.com/linux/melstride-runner-transcribe-vulkan",
+                        "sha256": sha,
+                        "bytes": 200
+                    }
+                }
+            },
+            {
+                "engine": ver,
+                "os": "windows",
+                "arch": "x86_64",
+                "runners": {
+                    "transcribe-vulkan": {
+                        "source": "https://example.com/windows/melstride-runner-transcribe-vulkan.exe",
+                        "sha256": sha,
+                        "bytes": 300
+                    }
+                }
+            }
+        ]);
+        let bytes = multi.to_string().into_bytes();
+
+        let linux = select_catalog_for(&bytes, ver, "linux", "x86_64")
+            .unwrap()
+            .expect("linux x86_64 catalog");
+        assert_eq!(
+            select_package(&linux.runners, "transcribe-vulkan", 4)
+                .unwrap()
+                .bytes,
+            200
+        );
+        assert_eq!(
+            select_package(&linux.runners, "transcribe", 4)
+                .unwrap()
+                .bytes,
+            100
+        );
+
+        let windows = select_catalog_for(&bytes, ver, "windows", "x86_64")
+            .unwrap()
+            .expect("windows x86_64 catalog");
+        assert_eq!(
+            select_package(&windows.runners, "transcribe-vulkan", 4)
+                .unwrap()
+                .source,
+            "https://example.com/windows/melstride-runner-transcribe-vulkan.exe"
+        );
+        assert!(select_package(&windows.runners, "transcribe", 4).is_none());
+
+        assert!(
+            select_catalog_for(&bytes, ver, "macos", "aarch64")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_catalog_for(&bytes, ver, "linux", "aarch64")
+                .unwrap()
+                .is_none()
+        );
+
+        // Platform guard preserves CPU-only macOS while allowing Linux and Windows Vulkan installs.
+        assert!(check_backend_platform(Backend::TranscribeVulkan, "linux").is_ok());
+        assert!(check_backend_platform(Backend::TranscribeVulkan, "windows").is_ok());
+        let mac_err = check_backend_platform(Backend::TranscribeVulkan, "macos").unwrap_err();
+        assert!(
+            mac_err.to_string().contains("macOS") && mac_err.to_string().contains("CPU-only"),
+            "{mac_err}"
+        );
+        assert!(check_backend_platform(Backend::Transcribe, "macos").is_ok());
     }
 
     #[test]

@@ -5,6 +5,7 @@ on:
     branches:
       - sdk/embedding-alpha
       - release/alpha-2
+      - release/alpha-3
       - main
   pull_request:
     branches:

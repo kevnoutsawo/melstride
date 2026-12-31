@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "melstride"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "axum",
  "clap",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-asr"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "hound",
  "melstride-core",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-audio"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "hound",
  "melstride-core",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "dirs",
  "keyring",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-models"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "dirs",
  "hex",
@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-polish"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "llama-cpp-2",
  "melstride-core",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-runner-llama"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "clap",
  "libc",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-runner-onnx"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "melstride-core",
  "ort",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "melstride-runner-transcribe"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "bytemuck",
  "clap",

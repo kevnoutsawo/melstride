@@ -1,4 +1,101 @@
-# Melstride v0.1.0-alpha.2 (prerelease)
+# Melstride v0.1.0-alpha.3 (candidate, not published)
+
+**Status: draft for review.** Nothing below is released. Release files,
+their hashes and release-build GPU tests are pending. Until `v0.1.0-alpha.3` is
+published, use the published release:
+[v0.1.0-alpha.2](#melstride-v010-alpha2-published-prerelease) below, and the
+crate `melstride =0.1.0-alpha.2`.
+
+## What alpha.3 adds
+
+- **Opt-in Vulkan GPU transcription runner** for Linux x86-64 and Windows x64:
+  `melstride-runner-transcribe-vulkan` (`.exe` on Windows), a separate
+  baseline (portable x86-64) binary. CPU remains the default.
+- Install it with `melstride backend install transcribe-vulkan`. A CPU install
+  or CPU `pull` never downloads it, and Melstride installs no system Vulkan
+  packages: you need your GPU vendor's driver and the Vulkan loader.
+- `MELSTRIDE_VULKAN_DEVICE=0` (or another device index) selects that binary and
+  no other for `pull`, `run`, `serve` and the SDK. Unset: CPU, as in alpha.2.
+- A missing driver, no hardware GPU, a bad index, a software renderer or too
+  little VRAM stops with an error. There is no silent CPU fallback.
+- The Kestrel-derived segmenter stays excluded, as in the CPU runners.
+
+State of the source: runner Vulkan selection and errors, the
+`transcribe-vulkan` catalog key, CLI and SDK binary selection and the Windows
+packaging path are implemented. `[daemon] runner_backend = "cpu"` forces the
+CPU runner even with the variable set. The catalog in the repository is empty
+by design: the release scripts generate it from the exact uploaded files and
+embed it in the CLI. Details: [BACKENDS.md](docs/BACKENDS.md#vulkan-gpu-runner-alpha3-candidate).
+
+## Try it (once alpha.3 is published)
+
+Linux x86-64. The CLI installs the CPU runner on demand, so only the Vulkan
+runner is explicit:
+
+```sh
+melstride backend install transcribe-vulkan
+export MELSTRIDE_VULKAN_DEVICE=0
+melstride pull whisper:tiny
+melstride run whisper:tiny speech.wav      # runs on Vulkan device 0
+unset MELSTRIDE_VULKAN_DEVICE              # back to CPU
+```
+
+Windows x64 (PowerShell). The archive includes the CPU
+`melstride-runner-transcribe.exe`, which stays the default:
+
+```powershell
+.\melstride.exe backend install transcribe-vulkan
+$env:MELSTRIDE_VULKAN_DEVICE = "0"
+.\melstride.exe run whisper:tiny speech.wav   # runs on Vulkan device 0
+Remove-Item Env:MELSTRIDE_VULKAN_DEVICE        # back to CPU
+```
+
+Which index is your GPU depends on the Vulkan device order; a wrong index
+fails and lists the devices found.
+
+You supply: on Linux the GPU driver and `libvulkan.so.1`; on Windows the GPU
+vendor's driver (it provides `vulkan-1.dll`) and the Microsoft Visual C++
+Redistributable (x64), as for the CPU runner. The Vulkan SDK is only for
+building. Rust: depend on `melstride =0.1.0-alpha.3`
+(not on crates.io until published) and set the variable in your process
+environment before loading a model.
+
+## Upgrade checklist: alpha.2 to alpha.3
+
+- [ ] Upgrade the CLI, runners and crate together. They must share a protocol
+  version; mixing alpha.2 and alpha.3 files is unsupported.
+- [ ] Re-verify downloads against the alpha.3 `SHA256SUMS` / `.sha256` files.
+- [ ] Linux: run `melstride --version` (expect `melstride 0.1.0-alpha.3`), then
+  `melstride pull whisper:tiny`; the CPU runner is fetched again for the new
+  version.
+- [ ] Windows: replace the whole folder, keeping `melstride.exe` and the CPU
+  runner side by side.
+- [ ] Embedded apps: bump `melstride = "=0.1.0-alpha.3"` and rebuild; if you set
+  `runner_dir`, replace the runners in it (`backend install` refuses while it
+  is set).
+- [ ] GPU users only: install a current GPU driver and Vulkan loader, run
+  `melstride backend install transcribe-vulkan`, then set
+  `MELSTRIDE_VULKAN_DEVICE`. Skip this and nothing changes.
+- [ ] Servers: set the variable in the environment of `melstride serve`, then
+  restart it; the daemon reads it when it starts a runner.
+
+## Not verified yet
+
+- Release-built files on real GPUs. Linux hardware runs so far used an earlier
+  local development binary: Whisper Tiny and Parakeet matched the CPU
+  transcripts. No Windows GPU result, no CPU vs Vulkan benchmark and no
+  speed-up is claimed.
+- The published asset names, sizes and SHA-256 values for the Vulkan runner.
+- The shared-library list of the published Linux binary. A local Ubuntu 22.04
+  build passed the glibc check (`MAX_GLIBC=2.35`); the Vulkan and CPU runners
+  each need glibc 2.34 or older there. The published files are not checked yet.
+- AMD, NVIDIA and Intel driver coverage; Intel Iris Xe is the first planned
+  hardware test.
+- macOS has no Vulkan runner. Alpha.3 does not change macOS behavior.
+
+---
+
+# Melstride v0.1.0-alpha.2 (published prerelease)
 
 Local-first CPU transcription from the command line, Rust and a local HTTP
 server. This is an alpha. Expect rough edges, and check the limits below.

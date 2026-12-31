@@ -10,6 +10,7 @@ file listing confirms presence only. Model weights are separate.
 | `pull whisper:tiny`, `pull parakeet:0.6b-v3`, `run` | transcribe | Model weights |
 | `pull` for a GGUF chat model | llama | Model weights |
 | `vad` | onnx | Silero graph and ONNX Runtime library |
+| `pull`, `run`, `serve` with `MELSTRIDE_VULKAN_DEVICE` set (alpha.3 candidate) | transcribe-vulkan | Model weights, a Vulkan driver and a hardware GPU; install it first with `backend install transcribe-vulkan` |
 
 ## Choose how to supply runners
 
@@ -27,9 +28,14 @@ engine from [backends.json](../crates/melstride/backends.json). The released
 Linux CLI embeds a catalog pointing at its own release's runner files, so
 `melstride backend install transcribe` downloads and verifies the runner on
 demand. The Windows and macOS archives have no managed install: they ship the
-runner beside the CLI. A source build embeds whatever its checkout's
-`backends.json` holds, so source builds use the build commands above or a local
-catalog.
+runner beside the CLI. The alpha.3 candidate adds a managed
+`transcribe-vulkan` install on Windows too (see
+[Vulkan GPU runner](#vulkan-gpu-runner-alpha3-candidate)). The checked-in
+`backends.json` is an empty list (`[]`): the release scripts generate the real
+catalog (`scripts/stage_release.sh` on Linux, `scripts/native_package.py
+--with-vulkan` on Windows) with the size and SHA-256 of the exact files to be
+uploaded, and embed it only in the CLI they build. A plain source build embeds
+`[]`, so source builds use the build commands above or a local catalog.
 
 To override the embedded list, set `MELSTRIDE_BACKEND_CATALOG` to the absolute path
 of a trusted local JSON file. Treat this file as executable code. It authorizes
@@ -93,6 +99,142 @@ without the catalog or network. Each file activates independently.
 catalog lacks the needed runner, or `runner_dir` is configured. HTTP requests and
 Rust library calls never install executables. For a daemon on another machine,
 provision runners on that machine before sending inference requests.
+
+## Vulkan GPU runner (alpha.3 candidate)
+
+**Status:** `v0.1.0-alpha.3` candidate, not published. The published
+`v0.1.0-alpha.2` and the `melstride =0.1.0-alpha.2` crate have no GPU runner
+and ignore `MELSTRIDE_VULKAN_DEVICE`. The code is in this checkout. Not yet
+done: the published release files with their size and SHA-256 values, and
+release-build tests on physical GPUs (see
+[Verified so far](#verified-so-far) and
+[RELEASE_NOTES.md](../RELEASE_NOTES.md#not-verified-yet)). The alpha.3
+commands below need the published release.
+
+| | |
+| --- | --- |
+| Binary | `melstride-runner-transcribe-vulkan` (`.exe` on Windows), a separate file from the CPU runner |
+| Platforms | Linux x86-64 and Windows x64, baseline portable x86-64 code (no host tuning). macOS: none; any Vulkan request fails there |
+| Catalog key | `transcribe-vulkan`, same pinned size and SHA-256 over HTTPS format and platform matching as `transcribe` |
+| Install | `melstride backend install transcribe-vulkan`, explicit. `backend install transcribe` never fetches it |
+| Select | `MELSTRIDE_VULKAN_DEVICE=<index>` picks this binary and no other for `pull`, `run`, `serve` and the SDK |
+| Default | variable unset or empty: the CPU runner, exactly as in alpha.2 |
+
+How selection works (`crates/melstride/src/runner.rs`, `[daemon] runner_backend`):
+
+- `auto` (the default): variable unset or empty selects CPU; a numeric index
+  selects the Vulkan binary and never CPU.
+- `cpu`: always the CPU runner, even with the variable set.
+- `vulkan`: always the Vulkan binary (device from the variable, else the
+  runner's default selection).
+- A non-numeric or out-of-range value fails with an error naming the variable.
+- With the variable set, `pull` provisions the Vulkan runner instead of the CPU
+  runner when it is missing and the catalog lists it; with it unset, `pull`
+  behaves as in alpha.2 and never touches the GPU runner.
+- If `[daemon] runner_dir` is set, runners come only from that directory: copy
+  `melstride-runner-transcribe-vulkan` there; `backend install` refuses.
+- `backend list` shows `transcribe-vulkan` on Linux and Windows.
+
+The runner (`crates/melstride-runner-transcribe`, built with `--features
+vulkan`) never falls back to CPU once Vulkan is requested. It fails with a
+message naming the cause:
+
+- Binary not installed: the error says to run
+  `melstride backend install transcribe-vulkan`.
+- Missing Vulkan loader or driver (`libvulkan.so.1`, `vulkan-1.dll`).
+- No hardware Vulkan device, or an index out of range (the error lists the
+  devices found).
+- A software renderer such as `llvmpipe` (rejected as not a GPU).
+- Too little free VRAM (needs 1.2 times the model size).
+- No package for this platform in the catalog: unset the variable to use CPU.
+
+The CLI and SDK forward `MELSTRIDE_VULKAN_DEVICE`, `VK_ICD_FILENAMES` and
+`VK_DRIVER_FILES` to the Vulkan runner only (the CPU runner does not get
+them). Other `MELSTRIDE_*` variables such as API keys stay stripped.
+
+### What you provide
+
+Melstride installs no system Vulkan packages and the runner bundles no Vulkan
+files. The driver is yours:
+
+- **Linux:** your GPU vendor's Vulkan driver (Mesa for Intel and AMD, the
+  vendor driver for NVIDIA) and the Vulkan loader (`libvulkan.so.1`, package
+  `libvulkan1`). The Vulkan SDK is not needed.
+- **Windows:** a current GPU driver from the vendor; it supplies `vulkan-1.dll`.
+  The Vulkan SDK is only needed to build the runner, never to run it. The
+  runner needs the same Microsoft Visual C++ Redistributable (x64) as the CPU
+  runner; without it Windows stops the start with a missing-DLL error (see
+  [RELEASE_NOTES.md](../RELEASE_NOTES.md)).
+
+### Release files and catalog
+
+The catalog is generated by the release scripts, not checked in. The files and
+checks, as built for the candidate:
+
+- Linux x86-64: `scripts/build_vulkan.sh` builds the runner (baseline CPU
+  flags, Kestrel segmenter excluded) and `--verify` checks it;
+  `scripts/stage_release.sh` verifies it with `MAX_GLIBC=2.35`, writes the
+  catalog with `transcribe`, `transcribe-x86-64-v3` and `transcribe-vulkan`
+  entries and embeds it in the CLI. On Ubuntu 22.04, the local Vulkan and CPU
+  runners each require glibc 2.34 or older, within the 2.35 ceiling.
+  `scripts/setup_vulkan_toolchain_jammy.sh` prepares the build toolchain
+  without root.
+- Windows x64: `python scripts/native_package.py --with-vulkan` (on a Windows
+  build host with the pinned LunarG SDK) builds the runner, audits its
+  imports, writes `melstride-runner-transcribe-vulkan.exe`, its `.sha256` and
+  `backends-windows-x86_64.json`, and embeds that catalog in `melstride.exe`.
+  The `.zip` keeps its alpha.2 contents (CLI, CPU runner, notices); the Vulkan
+  runner is a separate download, installed on request.
+- Both catalogs use HTTPS URLs to the release's own files, with the length and
+  SHA-256 of the exact uploaded bytes.
+
+### Install and run
+
+Linux (the CLI installs the CPU runner on demand, so the Vulkan runner is the
+only extra step):
+
+```sh
+melstride backend install transcribe-vulkan
+melstride backend list
+MELSTRIDE_VULKAN_DEVICE=0 melstride pull whisper:tiny
+MELSTRIDE_VULKAN_DEVICE=0 melstride run whisper:tiny speech.wav
+MELSTRIDE_VULKAN_DEVICE=0 melstride serve
+```
+
+Windows PowerShell. The archive already contains `melstride-runner-transcribe.exe`
+(CPU), which stays the default:
+
+```powershell
+.\melstride.exe backend install transcribe-vulkan
+.\melstride.exe backend list
+$env:MELSTRIDE_VULKAN_DEVICE = "0"
+.\melstride.exe run whisper:tiny speech.wav
+Remove-Item Env:MELSTRIDE_VULKAN_DEVICE    # back to CPU
+```
+
+Which index is your GPU depends on the Vulkan device order. A wrong index, or
+a machine with only a software renderer, fails with an error that lists the
+devices found. The daemon passes its own environment to the runners it starts:
+set the variable in the environment of `melstride serve`, not per request.
+
+### Local testing without a release
+
+Stage a build with `scripts/build_vulkan.sh OUT_DIR` (Linux x86-64). It
+writes the file as `melstride-runner-transcribe`, the same name as the CPU
+runner, so rename it to `melstride-runner-transcribe-vulkan` before use.
+Then point `MELSTRIDE_BACKEND_CATALOG` at a trusted local catalog that lists
+it under `transcribe-vulkan` (`scripts/catalog.py RUNNER_DIR --base-url
+HTTPS_URL` prints one; it uploads nothing), or copy the renamed binary into
+`[daemon] runner_dir`. Treat the catalog as executable code. Direct run:
+`MELSTRIDE_VULKAN_DEVICE=0 melstride-runner-transcribe --model MODEL --backend vulkan`
+(needs a `--features vulkan` build).
+
+### Verified so far
+
+- Linux x86-64: Whisper Tiny and Parakeet transcripts matched between CPU and
+  an earlier local alpha.3 development Vulkan binary on physical hardware.
+  Release-built files, other models, other GPUs and speed are not measured.
+- Windows: nothing is claimed. No Windows GPU run has been made.
 
 ## Locations and memory
 

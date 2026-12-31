@@ -14,6 +14,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use melstride::runner::{
     LLAMA_RUNNER_BIN, RunnerChat, RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN,
+    TRANSCRIBE_VULKAN_RUNNER_BIN,
 };
 use melstride::scheduler::{KeepAlive, LoadedProvider, Loader, MemProbe, Scheduler};
 use melstride::security::Security;
@@ -2115,4 +2116,235 @@ async fn chat_runner_cancels_for_dictation_and_handles_crash_mid_stream_timeout_
         wait_until_exited(hung_pid, Duration::from_secs(2)).await,
         "timed-out chat runner pid {hung_pid} was not killed"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_forwards_vulkan_device_env_strips_secrets_and_preserves_cpu_default() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run_case = |label: &str, vk_env: Option<&str>| -> (String, String, String) {
+        let root =
+            std::env::temp_dir().join(format!("melstride-vk-fwd-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_home = root.join("config");
+        let data_home = root.join("data");
+        let run_dir = root.join("run");
+        let bin_dir = root.join("bin");
+        let probe_file = root.join("env.probe");
+        for d in [&cfg_home, &data_home, &run_dir, &bin_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let registry = ModelRegistry::with_default_models();
+        let _ = install_sparse_models(
+            &data_home.join("melstride").join("models"),
+            &registry,
+            &["parakeet:0.6b-v3"],
+        );
+
+        let real_runner = runner_bin_dir().join(TRANSCRIBE_RUNNER_BIN);
+        for (bin_name, bin_tag) in [
+            (TRANSCRIBE_RUNNER_BIN, "cpu"),
+            (TRANSCRIBE_VULKAN_RUNNER_BIN, "vulkan"),
+        ] {
+            let wrapper = bin_dir.join(bin_name);
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nprintf 'BIN={bin_tag}\\nVK=%s\\nSECRET=%s\\n' \"${{MELSTRIDE_VULKAN_DEVICE:-}}\" \"${{MELSTRIDE_API_KEY:-}}\" > \"{}\"\nexec \"{}\" --fake \"$@\"\n",
+                    probe_file.display(),
+                    real_runner.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let melstride_cfg_dir = cfg_home.join("melstride");
+        std::fs::create_dir_all(&melstride_cfg_dir).unwrap();
+        std::fs::write(
+            melstride_cfg_dir.join("config.toml"),
+            format!(
+                "[asr]\nmodel = \"parakeet:0.6b-v3\"\n\n\
+                 [polish]\nbackend = \"none\"\n\n\
+                 [daemon]\nport = {port}\nkeep_alive = \"-1\"\n\
+                 runner_dir = \"{}\"\npreload = false\n",
+                bin_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_melstride"));
+        cmd.args([
+            "serve",
+            "--profile",
+            "desktop",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_RUNTIME_DIR", &run_dir)
+        .env("MELSTRIDE_API_KEY", "must-not-leak")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        match vk_env {
+            Some(val) => {
+                cmd.env("MELSTRIDE_VULKAN_DEVICE", val);
+            }
+            None => {
+                cmd.env_remove("MELSTRIDE_VULKAN_DEVICE");
+            }
+        }
+        let mut guard = ChildGuard(Some(cmd.spawn().expect("spawn melstride")));
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if agent
+                .get(format!("{base}/healthz"))
+                .call()
+                .is_ok_and(|r| r.status() == 200)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "melstride ({label}) did not become healthy"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let (ct, body) = multipart(&[("model", "parakeet:0.6b-v3")], &wav(0.1));
+        let resp = agent
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .header("Content-Type", &ct)
+            .send(&body[..])
+            .expect("transcribe request");
+        assert_eq!(resp.status(), 200);
+
+        let ps_text = agent
+            .get(format!("{base}/api/ps"))
+            .call()
+            .unwrap()
+            .into_body()
+            .read_to_string()
+            .unwrap();
+        let ps: Value = serde_json::from_str(&ps_text).unwrap();
+        let backend = ps["models"][0]["backend"].as_str().unwrap().to_string();
+        let device = ps["models"][0]["device"].as_str().unwrap().to_string();
+        let probed = std::fs::read_to_string(&probe_file).unwrap();
+
+        if let Some(child) = guard.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+            guard.0 = None;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        (backend, device, probed)
+    };
+
+    let (cpu_backend, cpu_device, cpu_probe) = run_case("cpu-default", None);
+    assert_eq!(cpu_backend, "cpu");
+    assert_eq!(cpu_device, "fake-device");
+    assert_eq!(cpu_probe, "BIN=cpu\nVK=\nSECRET=\n");
+
+    let (vk_backend, vk_device, vk_probe) = run_case("vk-optin", Some("0"));
+    assert_eq!(vk_backend, "vulkan");
+    assert_eq!(vk_device, "fake-vulkan:0");
+    assert_eq!(vk_probe, "BIN=vulkan\nVK=0\nSECRET=\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vulkan_selection_refuses_cpu_fallback_and_reports_missing_driver() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("melstride-vk-sep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Only CPU runner is present in runner_dir.
+    let cpu_runner = root.join(TRANSCRIBE_RUNNER_BIN);
+    std::fs::copy(runner_bin_dir().join(TRANSCRIBE_RUNNER_BIN), &cpu_runner).unwrap();
+    std::fs::set_permissions(&cpu_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reg = ModelRegistry::with_default_models();
+    let info = reg.resolve("whisper:tiny").unwrap();
+    let dummy_model = root.join("dummy.bin");
+    std::fs::write(&dummy_model, b"dummy").unwrap();
+
+    // 1. Requesting Vulkan when only CPU binary exists fails clearly and refuses CPU fallback.
+    let opts = RunnerSpawnOptions {
+        runner_dir: Some(root.clone()),
+        threads: 2,
+        backend: "vulkan".into(),
+        extra_args: vec!["--fake".into()],
+        ..Default::default()
+    };
+    let err = RunnerTranscriber::spawn(info, &dummy_model, None, &opts)
+        .await
+        .err()
+        .expect("missing Vulkan binary must not fall back to CPU binary")
+        .to_string();
+    assert!(
+        err.contains(TRANSCRIBE_VULKAN_RUNNER_BIN)
+            && err.contains("melstride backend install transcribe-vulkan")
+            && err.contains("refusing CPU fallback"),
+        "{err}"
+    );
+
+    // 2. Vulkan binary exists but fails to load libvulkan.so.1 -> clear missing-driver error.
+    let vk_runner = root.join(TRANSCRIBE_VULKAN_RUNNER_BIN);
+    std::fs::write(
+        &vk_runner,
+        "#!/bin/sh\necho 'melstride-runner-transcribe-vulkan: error while loading shared libraries: libvulkan.so.1: cannot open shared object file' >&2\nexit 127\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&vk_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = RunnerTranscriber::spawn(info, &dummy_model, None, &opts)
+        .await
+        .err()
+        .expect("missing libvulkan.so.1 must fail clearly")
+        .to_string();
+    assert!(
+        err.contains("Vulkan runtime/driver unavailable")
+            && err.contains("refusing CPU fallback")
+            && err.contains("libvulkan.so.1"),
+        "{err}"
+    );
+
+    // 3. Real CPU-only runner installed as Vulkan binary fails clearly in non-fake mode.
+    std::fs::copy(&cpu_runner, &vk_runner).unwrap();
+    std::fs::set_permissions(&vk_runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let real_vk_opts = RunnerSpawnOptions {
+        runner_dir: Some(root.clone()),
+        threads: 2,
+        backend: "vulkan".into(),
+        ..Default::default()
+    };
+    let err = RunnerTranscriber::spawn(info, &dummy_model, None, &real_vk_opts)
+        .await
+        .err()
+        .expect("CPU-only binary under Vulkan backend must fail clearly")
+        .to_string();
+    assert!(
+        err.contains("Vulkan") && err.contains("refusing CPU fallback"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

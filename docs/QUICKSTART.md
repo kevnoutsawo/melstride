@@ -3,7 +3,10 @@
 Transcribe a WAV file with Melstride on a CPU. These steps build the
 `v0.1.0-alpha.2` source and use shell commands for Linux x86-64; the
 source also builds on Windows x64 and macOS arm64. For a prebuilt install on
-any of the three, see [RELEASE_NOTES.md](../RELEASE_NOTES.md).
+any of the three, see [RELEASE_NOTES.md](../RELEASE_NOTES.md). An opt-in
+Vulkan GPU runner is a candidate for alpha.3 and is not part of this
+quickstart (these steps build the CPU runner only); see
+[backends](BACKENDS.md#vulkan-gpu-runner-alpha3-candidate).
 
 ## 1. Build
 

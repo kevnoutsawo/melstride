@@ -54,8 +54,9 @@ pub struct RunnerProcessConfig<'a> {
     pub label: &'a str,
     /// CLI arguments passed to the runner binary.
     pub args: Vec<OsString>,
-    /// Additional environment variable prefixes forwarded beyond the base
-    /// allowlist (`PATH`, `HOME`, `LANG`, `XDG_*`), e.g. `&["TRANSCRIBE_"]`.
+    /// Additional environment variable prefixes (ending in `_`, e.g. `"TRANSCRIBE_"`)
+    /// or exact variable names (e.g. `"MELSTRIDE_VULKAN_DEVICE"`) forwarded beyond
+    /// the base allowlist (`PATH`, `HOME`, `LANG`, `XDG_*`).
     pub extra_env_prefixes: &'a [&'a str],
     /// Startup handshake timeout.
     pub ready_timeout: Duration,
@@ -121,55 +122,238 @@ fn usable_runner(path: &Path) -> bool {
     path.is_file()
 }
 
-/// Resolve an explicit override, then a managed runner, then a sibling. Never search PATH.
+fn is_managed_runner(bin_name: &str) -> bool {
+    matches!(
+        bin_name,
+        "melstride-runner-transcribe"
+            | "melstride-runner-transcribe-vulkan"
+            | "melstride-runner-llama"
+            | "melstride-runner-onnx"
+    )
+}
+
+fn runner_filename(bin_name: &str, exe_suffix: &str) -> String {
+    if !exe_suffix.is_empty()
+        && bin_name
+            .len()
+            .checked_sub(exe_suffix.len())
+            .is_some_and(|start| bin_name[start..].eq_ignore_ascii_case(exe_suffix))
+    {
+        bin_name.to_owned()
+    } else {
+        format!("{bin_name}{exe_suffix}")
+    }
+}
+
+/// Directory containing the executable or shared library (DLL) that owns this code.
+///
+/// On Windows, when `melstride` is embedded inside a DLL (such as `melstride_ffi.dll`
+/// loaded by `python.exe` or `node.exe`), `std::env::current_exe()` points to the host
+/// process rather than the directory holding `melstride_ffi.dll` and its sibling runners.
+#[cfg(windows)]
+fn current_module_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    type HModule = *mut std::ffi::c_void;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut HModule,
+        ) -> i32;
+        fn GetModuleFileNameW(h_module: HModule, lp_filename: *mut u16, n_size: u32) -> u32;
+    }
+
+    let mut module: HModule = std::ptr::null_mut();
+    let addr = current_module_dir as *const () as *const u16;
+    // SAFETY: `addr` points to a function inside this loaded module;
+    // `UNCHANGED_REFCOUNT` avoids incrementing the module refcount.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+
+    let mut len = 260usize;
+    loop {
+        let mut buf = vec![0u16; len];
+        // SAFETY: `buf` has capacity `len` UTF-16 code units.
+        let written = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), len as u32) } as usize;
+        if written == 0 {
+            return None;
+        }
+        if written < len {
+            buf.truncate(written);
+            let path = PathBuf::from(OsString::from_wide(&buf));
+            return path.parent().map(Path::to_path_buf);
+        }
+        if len >= 32_768 {
+            return None;
+        }
+        len = (len * 2).min(32_768);
+    }
+}
+
+#[cfg(not(windows))]
+fn current_module_dir() -> Option<PathBuf> {
+    None
+}
+
+fn missing_runner_error(
+    bin_name: &str,
+    candidate: &Path,
+    extra_candidate: Option<&Path>,
+) -> MelstrideError {
+    let location = match extra_candidate {
+        Some(extra) => format!("{} or {}", candidate.display(), extra.display()),
+        None => candidate.display().to_string(),
+    };
+    if bin_name == crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN {
+        return MelstrideError::Model(format!(
+            "Vulkan runner binary not found or not executable at {location} — install it with \
+             `melstride backend install transcribe-vulkan` (or build \
+             `cargo build --release -p melstride-runner-transcribe --features vulkan` as \
+             `{bin_name}`); refusing CPU fallback (unset MELSTRIDE_VULKAN_DEVICE to use CPU)"
+        ));
+    }
+    let features = match bin_name {
+        "melstride-runner-onnx" => " --features onnx",
+        "melstride-runner-llama" => " --features llama-cpp",
+        _ => "",
+    };
+    MelstrideError::Model(format!(
+        "runner binary not found or not executable at {location} — build it with `cargo build --release -p {bin_name}{features}` \
+         or install the matching managed backend"
+    ))
+}
+
+fn resolve_runner_binary_with(
+    runner_dir: Option<&Path>,
+    managed_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    module_dir: Option<&Path>,
+    bin_name: &str,
+    exe_suffix: &str,
+    usable: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, MelstrideError> {
+    let filename = runner_filename(bin_name, exe_suffix);
+    if let Some(dir) = runner_dir.filter(|d| !d.as_os_str().is_empty()) {
+        let candidate = dir.join(&filename);
+        return if usable(&candidate) {
+            Ok(candidate)
+        } else {
+            Err(missing_runner_error(bin_name, &candidate, None))
+        };
+    }
+
+    if is_managed_runner(bin_name)
+        && let Some(root) = managed_dir
+    {
+        let path = root.join(&filename);
+        if usable(&path) {
+            return Ok(path);
+        }
+    }
+
+    let primary_candidate = exe_dir.map(|d| d.join(&filename));
+    if let Some(candidate) = primary_candidate.as_ref()
+        && usable(candidate)
+    {
+        return Ok(candidate.clone());
+    }
+
+    let secondary_candidate = module_dir
+        .filter(|m| exe_dir != Some(*m))
+        .map(|d| d.join(&filename));
+    if let Some(candidate) = secondary_candidate.as_ref()
+        && usable(candidate)
+    {
+        return Ok(candidate.clone());
+    }
+
+    match (primary_candidate, secondary_candidate) {
+        (Some(primary), extra) => Err(missing_runner_error(bin_name, &primary, extra.as_deref())),
+        (None, Some(secondary)) => Err(missing_runner_error(bin_name, &secondary, None)),
+        (None, None) => Err(MelstrideError::Model(
+            "melstride executable has no parent directory".into(),
+        )),
+    }
+}
+
+/// Resolve an explicit override, then a managed runner, then a sibling of the
+/// executable (and on Windows, the loaded DLL module). Never search PATH.
 pub fn runner_binary_path(
     runner_dir: Option<&Path>,
     bin_name: &str,
 ) -> Result<PathBuf, MelstrideError> {
-    if runner_dir.is_none_or(|d| d.as_os_str().is_empty())
-        && matches!(
-            bin_name,
-            "melstride-runner-transcribe" | "melstride-runner-llama" | "melstride-runner-onnx"
-        )
-        && let Ok(root) = managed_runner_dir()
-    {
-        let path = root.join(format!("{bin_name}{}", std::env::consts::EXE_SUFFIX));
-        if usable_runner(&path) {
-            return Ok(path);
-        }
-    }
-    let dir = match runner_dir.filter(|d| !d.as_os_str().is_empty()) {
-        Some(d) => d.to_path_buf(),
-        None => std::env::current_exe()
-            .map_err(|e| MelstrideError::Model(format!("cannot locate melstride executable: {e}")))?
-            .parent()
-            .ok_or_else(|| {
-                MelstrideError::Model("melstride executable has no parent directory".into())
-            })?
-            .to_path_buf(),
-    };
-    let filename = format!("{bin_name}{}", std::env::consts::EXE_SUFFIX);
-    let candidate = dir.join(filename);
-    if usable_runner(&candidate) {
-        Ok(candidate)
+    let explicit = runner_dir.filter(|d| !d.as_os_str().is_empty());
+    let managed = if explicit.is_none() && is_managed_runner(bin_name) {
+        managed_runner_dir().ok()
     } else {
-        let features = match bin_name {
-            "melstride-runner-onnx" => " --features onnx",
-            "melstride-runner-llama" => " --features llama-cpp",
-            _ => "",
-        };
-        Err(MelstrideError::Model(format!(
-            "runner binary not found or not executable at {} — build it with `cargo build --release -p {bin_name}{features}` \
-             or install the matching managed backend",
-            candidate.display()
-        )))
+        None
+    };
+    let exe_dir = if explicit.is_none() {
+        let exe = std::env::current_exe().map_err(|e| {
+            MelstrideError::Model(format!("cannot locate melstride executable: {e}"))
+        })?;
+        exe.parent().map(Path::to_path_buf)
+    } else {
+        None
+    };
+    let module_dir = if explicit.is_none() {
+        current_module_dir()
+    } else {
+        None
+    };
+    resolve_runner_binary_with(
+        explicit,
+        managed.as_deref(),
+        exe_dir.as_deref(),
+        module_dir.as_deref(),
+        bin_name,
+        std::env::consts::EXE_SUFFIX,
+        usable_runner,
+    )
+}
+
+fn env_entry_matches(key: &str, entry: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        if entry.ends_with('_') {
+            key.get(..entry.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(entry))
+        } else {
+            key.eq_ignore_ascii_case(entry)
+        }
+    } else if entry.ends_with('_') {
+        key.starts_with(entry)
+    } else {
+        key == entry
     }
 }
 
-/// Environment variables forwarded into a runner subprocess (D6).
-pub(crate) fn allowed_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
-    #[cfg(windows)]
-    if ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"]
+fn allowed_env_key_for_platform(key: &str, extra_prefixes: &[&str], is_windows: bool) -> bool {
+    if is_windows
+        && [
+            "PATH",
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "PROGRAMDATA",
+        ]
         .iter()
         .any(|name| key.eq_ignore_ascii_case(name))
     {
@@ -177,7 +361,18 @@ pub(crate) fn allowed_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
     }
     matches!(key, "PATH" | "HOME" | "LANG")
         || key.starts_with("XDG_")
-        || extra_prefixes.iter().any(|p| key.starts_with(p))
+        || extra_prefixes
+            .iter()
+            .any(|entry| env_entry_matches(key, entry, is_windows))
+}
+
+/// Environment variables forwarded into a runner subprocess (D6).
+///
+/// Entries in `extra_prefixes` ending with `_` match by prefix (e.g.
+/// `"TRANSCRIBE_"`), while other entries match exact variable names (e.g.
+/// `"MELSTRIDE_VULKAN_DEVICE"`).
+pub(crate) fn allowed_env_key(key: &str, extra_prefixes: &[&str]) -> bool {
+    allowed_env_key_for_platform(key, extra_prefixes, cfg!(windows))
 }
 
 fn build_command(bin: &Path, args: &[OsString], extra_env_prefixes: &[&str]) -> Command {
@@ -1700,6 +1895,53 @@ impl RunnerProcess {
     }
 }
 
+fn is_missing_vulkan_loader(exit_code: Option<i32>, tail: &str) -> bool {
+    // Windows NTSTATUS STATUS_DLL_NOT_FOUND (0xC0000135) / STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139)
+    // and POSIX dynamic linker exit code 127 when libvulkan.so.1 is missing.
+    const WIN_STATUS_DLL_NOT_FOUND: i32 = 0xC000_0135u32 as i32;
+    const WIN_STATUS_ENTRYPOINT_NOT_FOUND: i32 = 0xC000_0139u32 as i32;
+    if matches!(
+        exit_code,
+        Some(WIN_STATUS_DLL_NOT_FOUND | WIN_STATUS_ENTRYPOINT_NOT_FOUND)
+    ) {
+        return true;
+    }
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("libvulkan")
+        || lower.contains("vulkan-1.dll")
+        || lower.contains("vk_icd")
+        || lower.contains("cannot open shared object file")
+    {
+        return true;
+    }
+    exit_code == Some(127) && tail.is_empty()
+}
+
+fn format_early_exit_error(
+    label: &str,
+    bin_name: &str,
+    exit_code: Option<i32>,
+    status_str: &str,
+    tail: &str,
+) -> String {
+    let base = if tail.is_empty() {
+        format!("runner for '{label}' exited before ready ({status_str})")
+    } else {
+        format!("runner for '{label}' exited before ready ({status_str}): {tail}")
+    };
+    if bin_name == crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN
+        && is_missing_vulkan_loader(exit_code, tail)
+    {
+        return format!(
+            "Vulkan runtime/driver unavailable for '{label}' \
+             (missing Vulkan loader/driver library such as libvulkan.so.1 or vulkan-1.dll); \
+             refusing CPU fallback (install GPU Vulkan drivers or unset MELSTRIDE_VULKAN_DEVICE \
+             to use CPU) — {base}"
+        );
+    }
+    base
+}
+
 async fn wait_for_ready(
     stdout: &mut BufReader<ChildStdout>,
     child: &mut Child,
@@ -1722,14 +1964,17 @@ async fn wait_for_ready(
                 .and_then(Result::ok);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let tail = stderr_tail.lock().unwrap_or_else(|e| e.into_inner()).text();
+            let exit_code = status.and_then(|s| s.code());
             let status_str = status
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "unknown status".into());
-            return Err(MelstrideError::Model(if tail.is_empty() {
-                format!("runner for '{label}' exited before ready ({status_str})")
-            } else {
-                format!("runner for '{label}' exited before ready ({status_str}): {tail}")
-            }));
+            return Err(MelstrideError::Model(format_early_exit_error(
+                label,
+                bin_name,
+                exit_code,
+                &status_str,
+                &tail,
+            )));
         }
         Ok(Err(e)) => {
             return Err(MelstrideError::Model(format!(
@@ -2047,16 +2292,217 @@ mod tests {
 
     #[test]
     fn env_allowlist_strips_secrets() {
-        let extra = &["TRANSCRIBE_"];
+        let extra = crate::runner::TRANSCRIBE_EXTRA_ENV;
+        let cpu_extra = crate::runner::TRANSCRIBE_CPU_EXTRA_ENV;
         assert!(allowed_env_key("PATH", extra));
         assert!(allowed_env_key("HOME", extra));
         assert!(allowed_env_key("LANG", extra));
         assert!(allowed_env_key("XDG_CACHE_HOME", extra));
         assert!(allowed_env_key("TRANSCRIBE_NO_MMAP", extra));
+        assert!(allowed_env_key("MELSTRIDE_VULKAN_DEVICE", extra));
+        assert!(allowed_env_key("VK_ICD_FILENAMES", extra));
+        assert!(allowed_env_key("VK_DRIVER_FILES", extra));
         assert!(!allowed_env_key("TRANSCRIBE_NO_MMAP", &[]));
+        assert!(!allowed_env_key("MELSTRIDE_VULKAN_DEVICE", &[]));
+        assert!(!allowed_env_key("MELSTRIDE_VULKAN_DEVICE", cpu_extra));
+        assert!(!allowed_env_key("VK_ICD_FILENAMES", cpu_extra));
+        assert!(!allowed_env_key("VK_DRIVER_FILES", cpu_extra));
+        assert!(!allowed_env_key("MELSTRIDE_VULKAN_DEVICE_EXTRA", extra));
+        assert!(!allowed_env_key("MELSTRIDE_API_KEY", extra));
         assert!(!allowed_env_key("MELSTRIDE_ASR_API_KEY", extra));
+        assert!(!allowed_env_key("VK_SECRET", extra));
         assert!(!allowed_env_key("OPENAI_API_KEY", extra));
         assert!(!allowed_env_key("AWS_SECRET_ACCESS_KEY", extra));
+
+        // Windows platform allowlist: forwards loader/shader-cache system vars & case-insensitive Vulkan vars, strips secrets.
+        for key in [
+            "Path",
+            "SystemRoot",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "PROGRAMDATA",
+            "melstride_vulkan_device",
+            "vk_icd_filenames",
+            "vk_driver_files",
+            "transcribe_no_mmap",
+        ] {
+            assert!(
+                allowed_env_key_for_platform(key, extra, true),
+                "Windows should allow {key}"
+            );
+        }
+        for secret in [
+            "melstride_api_key",
+            "MELSTRIDE_API_KEY",
+            "MELSTRIDE_ASR_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "VK_SECRET",
+            "MELSTRIDE_VULKAN_DEVICE_EXTRA",
+        ] {
+            assert!(
+                !allowed_env_key_for_platform(secret, extra, true),
+                "Windows must strip {secret}"
+            );
+        }
+        assert!(!allowed_env_key_for_platform(
+            "melstride_vulkan_device",
+            cpu_extra,
+            true
+        ));
+    }
+
+    #[test]
+    fn runner_lookup_supports_managed_vulkan_and_windows_exe_and_dll_dirs() {
+        let managed = Path::new("/data/runners");
+        let exe_dir = Path::new("/host/python");
+        let dll_dir = Path::new("/sdk/melstride-dll");
+        let custom = Path::new("/custom/runners");
+
+        // Linux: managed dir wins over exe dir; CPU and Vulkan binaries stay strictly separated.
+        let vk_linux = managed.join("melstride-runner-transcribe-vulkan");
+        let cpu_linux = exe_dir.join("melstride-runner-transcribe");
+        let found_vk = resolve_runner_binary_with(
+            None,
+            Some(managed),
+            Some(exe_dir),
+            None,
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            "",
+            |p| p == vk_linux || p == cpu_linux,
+        )
+        .unwrap();
+        assert_eq!(found_vk, vk_linux);
+
+        // Having only CPU binary never satisfies Vulkan runner lookup.
+        let err = resolve_runner_binary_with(
+            None,
+            Some(managed),
+            Some(exe_dir),
+            None,
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            "",
+            |p| p == cpu_linux,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("melstride backend install transcribe-vulkan")
+                && err.contains("refusing CPU fallback"),
+            "{err}"
+        );
+
+        // Having only Vulkan binary never satisfies CPU runner lookup.
+        assert!(
+            resolve_runner_binary_with(
+                None,
+                Some(managed),
+                Some(exe_dir),
+                None,
+                crate::runner::TRANSCRIBE_RUNNER_BIN,
+                "",
+                |p| p == vk_linux,
+            )
+            .is_err()
+        );
+
+        // Windows: appends .exe (without doubling) and falls back from host exe dir (e.g. python.exe)
+        // to the loaded DLL directory (e.g. melstride_ffi.dll).
+        let dll_vk_win = dll_dir.join("melstride-runner-transcribe-vulkan.exe");
+        let found_dll = resolve_runner_binary_with(
+            None,
+            Some(managed),
+            Some(exe_dir),
+            Some(dll_dir),
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            ".exe",
+            |p| p == dll_vk_win,
+        )
+        .unwrap();
+        assert_eq!(found_dll, dll_vk_win);
+
+        // Windows managed install takes precedence over exe/DLL siblings.
+        let managed_vk_win = managed.join("melstride-runner-transcribe-vulkan.exe");
+        let found_managed = resolve_runner_binary_with(
+            None,
+            Some(managed),
+            Some(exe_dir),
+            Some(dll_dir),
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            ".exe",
+            |p| p == managed_vk_win || p == dll_vk_win,
+        )
+        .unwrap();
+        assert_eq!(found_managed, managed_vk_win);
+
+        // Explicit runner_dir never falls back to managed, exe, or DLL dirs.
+        assert!(
+            resolve_runner_binary_with(
+                Some(custom),
+                Some(managed),
+                Some(exe_dir),
+                Some(dll_dir),
+                crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+                ".exe",
+                |p| p == managed_vk_win || p == dll_vk_win,
+            )
+            .is_err()
+        );
+
+        // No double .exe suffix.
+        assert_eq!(
+            runner_filename("melstride-runner-transcribe-vulkan", ".exe"),
+            "melstride-runner-transcribe-vulkan.exe"
+        );
+        assert_eq!(
+            runner_filename("melstride-runner-transcribe-vulkan.EXE", ".exe"),
+            "melstride-runner-transcribe-vulkan.EXE"
+        );
+    }
+
+    #[test]
+    fn early_exit_diagnostics_identify_missing_vulkan_driver_on_linux_and_windows() {
+        let linux_msg = format_early_exit_error(
+            "whisper:tiny",
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            Some(127),
+            "exit status: 127",
+            "melstride-runner-transcribe-vulkan: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file or directory",
+        );
+        assert!(
+            linux_msg.contains("Vulkan runtime/driver unavailable")
+                && linux_msg.contains("refusing CPU fallback")
+                && linux_msg.contains("libvulkan.so.1"),
+            "{linux_msg}"
+        );
+
+        let win_dll_not_found = 0xC000_0135u32 as i32;
+        let windows_msg = format_early_exit_error(
+            "whisper:tiny",
+            crate::runner::TRANSCRIBE_VULKAN_RUNNER_BIN,
+            Some(win_dll_not_found),
+            "exit code: 0xc0000135",
+            "",
+        );
+        assert!(
+            windows_msg.contains("Vulkan runtime/driver unavailable")
+                && windows_msg.contains("vulkan-1.dll")
+                && windows_msg.contains("refusing CPU fallback"),
+            "{windows_msg}"
+        );
+
+        // CPU runner keeps standard message without misleading Vulkan text.
+        let cpu_msg = format_early_exit_error(
+            "whisper:tiny",
+            crate::runner::TRANSCRIBE_RUNNER_BIN,
+            Some(1),
+            "exit status: 1",
+            "model file corrupt",
+        );
+        assert!(!cpu_msg.contains("Vulkan"), "{cpu_msg}");
     }
 
     #[test]

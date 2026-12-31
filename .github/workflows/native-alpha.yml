@@ -1,25 +1,28 @@
 name: native-alpha
 
-# Build: package the pushed commit natively on Windows x86_64 and macOS arm64.
-# Verify: download the public release assets and run the same smoke test.
+# Build: package the pushed commit natively on Windows x86_64 (CPU .zip + separate
+# opt-in Vulkan .exe + embedded Windows GPU catalog) and macOS arm64 (CPU .tar.gz).
+# Verify: download the public release assets on fresh runners (no Vulkan SDK) and
+# run CPU isolation, fresh GPU install, no-hardware failure, and transcript checks.
 # Publishes nothing and uses no secrets.
 on:
   push:
     branches:
-      - release/alpha-2
-      - release/verify-alpha-2
+      - release/alpha-3
+      - release/verify-alpha-3
 
 permissions:
   contents: read
 
 env:
-  RELEASE_TAG: v0.1.0-alpha.2
+  RELEASE_TAG: v0.1.0-alpha.3
   PYTHONUTF8: "1"
   MACOSX_DEPLOYMENT_TARGET: "13.0"
+  VULKAN_SDK_ROOT: "C:/VulkanSDK/1.4.370.0"
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/release/alpha-2'
+    if: github.ref == 'refs/heads/release/alpha-3'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -66,19 +69,72 @@ jobs:
           PY
           rustc -vV
 
-      - name: Package
+      - name: Run native packaging unit tests
+        shell: bash
+        run: python -B -m unittest scripts/test_native_windows.py -v
+
+      # Verified, pinned official LunarG SDK install for Windows Vulkan runner build only.
+      # Does not export VULKAN_SDK to GITHUB_ENV or GITHUB_PATH so CPU builds and smoke
+      # tests stay isolated from SDK environment variables.
+      - name: Install verified Windows Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/native_windows_vulkan.py install-sdk --root "${VULKAN_SDK_ROOT}"
+
+      - name: Package (Windows CPU zip + separate Vulkan runner)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          VULKAN_SDK: ${{ env.VULKAN_SDK_ROOT }}
+          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}
+        run: python scripts/native_package.py --with-vulkan --release-base-url "${RELEASE_BASE_URL}"
+
+      - name: Package (macOS CPU archive)
+        if: runner.os == 'macOS'
         shell: bash
         run: python scripts/native_package.py
 
-      - name: Smoke test
+      - name: Verify staged dist layout and clean embedded catalog
         shell: bash
         run: |
+          git diff --quiet -- crates/melstride/backends.json
           python - <<'PY'
-          import glob, subprocess, sys
-          a = glob.glob("dist/*.tar.gz") + glob.glob("dist/*.zip")
-          assert len(a) == 1, a
-          subprocess.check_call([sys.executable, "scripts/native_smoke.py", a[0]])
+          import os, sys
+          from pathlib import Path
+          tag = os.environ["RELEASE_TAG"]
+          dist = Path("dist")
+          actual = sorted(p.name for p in dist.iterdir())
+          if sys.platform == "win32":
+              expected = sorted([
+                  f"melstride-{tag}-windows-x86_64.zip",
+                  f"melstride-{tag}-windows-x86_64.zip.sha256",
+                  "melstride-runner-transcribe-vulkan.exe",
+                  "melstride-runner-transcribe-vulkan.exe.sha256",
+                  "backends-windows-x86_64.json",
+                  "backends-windows-x86_64.json.sha256",
+              ])
+          else:
+              expected = sorted([
+                  f"melstride-{tag}-macos-arm64.tar.gz",
+                  f"melstride-{tag}-macos-arm64.tar.gz.sha256",
+              ])
+          assert actual == expected, f"unexpected dist contents: {actual} != {expected}"
+          print("ok: dist layout verified:", actual)
           PY
+
+      - name: Smoke test (Windows CPU isolation + Vulkan install & fail-closed checks)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python scripts/native_smoke.py \
+            "dist/melstride-${RELEASE_TAG}-windows-x86_64.zip" \
+            --vulkan-runner "dist/melstride-runner-transcribe-vulkan.exe" \
+            --expected-catalog "dist/backends-windows-x86_64.json"
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python scripts/native_smoke.py "dist/melstride-${RELEASE_TAG}-macos-arm64.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -89,7 +145,7 @@ jobs:
           retention-days: 14
 
   verify:
-    if: github.ref == 'refs/heads/release/verify-alpha-2'
+    if: github.ref == 'refs/heads/release/verify-alpha-3'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -110,7 +166,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download public release asset (unauthenticated)
+      - name: Download public release assets (unauthenticated)
         shell: bash
         env:
           ASSET_SUFFIX: ${{ matrix.suffix }}
@@ -120,9 +176,29 @@ jobs:
           base="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
           curl -fsSL --retry 3 -o "dist/${asset}" "${base}/${asset}"
           curl -fsSL --retry 3 -o "dist/${asset}.sha256" "${base}/${asset}.sha256"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            curl -fsSL --retry 3 -o "dist/melstride-runner-transcribe-vulkan.exe" \
+              "${base}/melstride-runner-transcribe-vulkan.exe"
+            curl -fsSL --retry 3 -o "dist/melstride-runner-transcribe-vulkan.exe.sha256" \
+              "${base}/melstride-runner-transcribe-vulkan.exe.sha256"
+          fi
           echo "ASSET=${asset}" >> "$GITHUB_ENV"
 
+      # Fresh Windows runner (no Vulkan SDK): verifies archive + standalone Vulkan
+      # checksums, PE imports, CPU isolation, fresh embedded-catalog install via
+      # `melstride backend install transcribe-vulkan`, offline reuse, no-hardware
+      # failure on MELSTRIDE_VULKAN_DEVICE=0, and preserved CPU default.
+      - name: Smoke test (Windows fresh install & no-hardware verification)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python scripts/native_smoke.py \
+            "dist/${ASSET}" \
+            --vulkan-runner "dist/melstride-runner-transcribe-vulkan.exe" \
+            --use-embedded-catalog
+
       # Checks the .sha256 file, shipped files and licenses, version, pull and two runs.
-      - name: Smoke test
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: python scripts/native_smoke.py "dist/${ASSET}"

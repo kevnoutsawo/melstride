@@ -14,7 +14,7 @@ members = [
 default-members = ["crates/melstride"]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Kevin Noutsawo"]
@@ -23,11 +23,11 @@ repository = "https://github.com/kevnoutsawo/melstride"
 homepage = "https://github.com/kevnoutsawo/melstride"
 
 [workspace.dependencies]
-melstride-core = { path = "crates/melstride-core", version = "=0.1.0-alpha.2" }
-melstride-audio = { path = "crates/melstride-audio", version = "=0.1.0-alpha.2", default-features = false }
-melstride-asr = { path = "crates/melstride-asr", version = "=0.1.0-alpha.2" }
-melstride-polish = { path = "crates/melstride-polish", version = "=0.1.0-alpha.2" }
-melstride-models = { path = "crates/melstride-models", version = "=0.1.0-alpha.2" }
+melstride-core = { path = "crates/melstride-core", version = "=0.1.0-alpha.3" }
+melstride-audio = { path = "crates/melstride-audio", version = "=0.1.0-alpha.3", default-features = false }
+melstride-asr = { path = "crates/melstride-asr", version = "=0.1.0-alpha.3" }
+melstride-polish = { path = "crates/melstride-polish", version = "=0.1.0-alpha.3" }
+melstride-models = { path = "crates/melstride-models", version = "=0.1.0-alpha.3" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

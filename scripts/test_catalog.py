@@ -131,6 +131,29 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicts"):
             self.build(transcribe_v3=True)
 
+    def test_vulkan_runner_is_separate_opt_in_entry(self):
+        vulkan = self.dir / "melstride-runner-transcribe-vulkan"
+        self.runner.write_bytes(elf())
+        vulkan.write_bytes(elf() + b"vulkan")
+        runners = self.build("https://example.com/v1")["runners"]
+        self.assertEqual(set(runners), {"transcribe", "transcribe-vulkan"})
+        self.assertEqual(
+            runners["transcribe-vulkan"],
+            {
+                "source": "https://example.com/v1/melstride-runner-transcribe-vulkan",
+                "bytes": vulkan.stat().st_size,
+                "sha256": hashlib.sha256(vulkan.read_bytes()).hexdigest(),
+            },
+        )
+        # The CPU entry keeps its own bytes, and --transcribe-v3 never touches the GPU key.
+        self.assertNotEqual(runners["transcribe"]["sha256"], runners["transcribe-vulkan"]["sha256"])
+        mapped = self.build(transcribe_v3=True)["runners"]
+        self.assertEqual(set(mapped), {"transcribe-x86-64-v3", "transcribe-vulkan"})
+
+    def test_vulkan_alone_is_a_valid_catalog(self):
+        (self.dir / "melstride-runner-transcribe-vulkan").write_bytes(elf())
+        self.assertEqual(set(self.build()["runners"]), {"transcribe-vulkan"})
+
 
 if __name__ == "__main__":
     unittest.main()

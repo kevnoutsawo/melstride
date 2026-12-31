@@ -42,6 +42,14 @@ use `melstride::LocalVad::load(model_path, runtime_path)`.
 
 ## Runners and models
 
+> **Candidate for `0.1.0-alpha.3` (not published):** an opt-in Vulkan GPU runner,
+> `melstride-runner-transcribe-vulkan`, for Linux and Windows x86-64. Setting
+> `MELSTRIDE_VULKAN_DEVICE=<index>` selects it (install it with
+> `melstride backend install transcribe-vulkan`; the SDK never downloads) and
+> never falls back to CPU; unset keeps the CPU runner. The published
+> `0.1.0-alpha.2` ignores the variable. See
+> [docs/BACKENDS.md](https://github.com/kevnoutsawo/melstride/blob/main/docs/BACKENDS.md#vulkan-gpu-runner-alpha3-candidate).
+
 `melstride` runs native inference in separate subprocess runners
 (`melstride-runner-transcribe`, and optionally `melstride-runner-onnx` for VAD
 or `melstride-runner-llama` for local GGUF chat). The runner crates are not
