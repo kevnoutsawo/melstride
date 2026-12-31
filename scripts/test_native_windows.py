@@ -302,6 +302,63 @@ class VulkanSdkAndCatalogTest(unittest.TestCase):
                 )
             self.assertFalse(dest.exists())
 
+    def test_https_opener_sets_user_agent_for_manifest_and_installer(self):
+        opener = winvk._https_opener()
+        self.assertEqual(opener.addheaders, [("User-Agent", winvk.HTTP_USER_AGENT)])
+        self.assertNotIn("python-urllib", winvk.HTTP_USER_AGENT.lower())
+        self.assertTrue(any(isinstance(h, winvk._HttpsOnlyRedirectHandler) for h in opener.handlers))
+
+        payload = b"MZfake-installer"
+        payload_sha = hashlib.sha256(payload).hexdigest()
+        manifest = json.dumps({
+            "version": winvk.VULKAN_SDK_VERSION,
+            "platform": "windows",
+            "file": winvk.VULKAN_SDK_FILENAME,
+            "sha": payload_sha,
+        }).encode("utf-8")
+        sdk_root = self.dir / "VulkanSDK" / winvk.VULKAN_SDK_VERSION
+        seen: list[tuple[str, str | None]] = []
+
+        class FakeResp(io.BytesIO):
+            code = 200
+            msg = "OK"
+
+            def info(self):
+                return {}
+
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_https_open(_handler, req):
+            seen.append((req.full_url, req.get_header("User-agent")))
+            if req.full_url == winvk.VULKAN_SDK_SHA_JSON_URL:
+                return FakeResp(manifest)
+            if req.full_url == winvk.VULKAN_SDK_URL:
+                return FakeResp(payload)
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+
+        def fake_run(cmd, **kwargs):
+            if Path(cmd[0]).name == winvk.VULKAN_SDK_FILENAME:
+                create_fake_vulkan_sdk(sdk_root)
+            return mock.Mock(returncode=0, stdout="shaderc\n", stderr="")
+
+        with mock.patch.object(
+            winvk.urllib.request.HTTPSHandler, "https_open", fake_https_open
+        ), mock.patch.object(winvk.subprocess, "run", side_effect=fake_run):
+            layout = winvk.install_verified_vulkan_sdk(
+                sdk_root, expected_sha256=payload_sha, repo_root=ROOT, platform_name="win32"
+            )
+        self.assertEqual(layout.root, sdk_root.resolve())
+        self.assertEqual(
+            seen,
+            [
+                (winvk.VULKAN_SDK_SHA_JSON_URL, winvk.HTTP_USER_AGENT),
+                (winvk.VULKAN_SDK_URL, winvk.HTTP_USER_AGENT),
+            ],
+        )
+
     def test_install_sdk_guards(self):
         with self.assertRaisesRegex(ValueError, "Windows-only"):
             winvk.install_verified_vulkan_sdk(self.dir / "sdk", platform_name="linux")

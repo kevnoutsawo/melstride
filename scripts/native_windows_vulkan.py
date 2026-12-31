@@ -34,6 +34,7 @@ VULKAN_SDK_SHA_JSON_URL = (
     f"https://sdk.lunarg.com/sdk/sha/{VULKAN_SDK_VERSION}/windows/vulkan_sdk.exe.json"
 )
 ALLOWED_SDK_HOSTS = frozenset({"sdk.lunarg.com"})
+HTTP_USER_AGENT = "melstride-release/1.0"
 MAX_SDK_INSTALLER_BYTES = 1 << 30  # 1 GiB ceiling on SDK installer download
 
 WINDOWS_VULKAN_RUNNER_KEY = "transcribe-vulkan"
@@ -175,7 +176,9 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _https_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    opener.addheaders = [("User-Agent", HTTP_USER_AGENT)]
+    return opener
 
 
 def verify_lunarg_manifest(
