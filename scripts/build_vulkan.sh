@@ -18,7 +18,8 @@
 # TRANSCRIBE_CPU is x86-64-v3 (default) or baseline (generic x86_64, no AVX).
 # MAX_GLIBC fails the run if the staged binary requires a newer glibc.
 # VULKAN_PREFIX optionally points to a local unpacked prefix (e.g. /path/to/usr)
-# supplying cmake, glslc, and SPIRV-Headers without root or system installs.
+# supplying cmake, glslc, SPIRV-Headers, Vulkan headers, and the link-time
+# libvulkan.so without root or system installs.
 # On Ubuntu 22.04 (glibc 2.35), scripts/setup_vulkan_toolchain_jammy.sh creates
 # such a prefix from pinned LunarG packages, because Jammy's own packages lack
 # glslc and ship Vulkan headers too old for the ggml shaders.
@@ -86,6 +87,10 @@ verify_runner() {
     printf '%s\n' "$libs" >&2
     die "$runner links build-tree-only libraries under $build_dir"
   fi
+  if [[ -n ${VULKAN_PREFIX:-} && $libs == *"${VULKAN_PREFIX%/}/"* ]]; then
+    printf '%s\n' "$libs" >&2
+    die "$runner links build-prefix libraries under $VULKAN_PREFIX"
+  fi
   [[ $libs == *'libvulkan.so.1'* ]] ||
     die "$runner does not link libvulkan.so.1 (not a Vulkan build)"
   check_loader_symbols "$runner" "$libs"
@@ -127,17 +132,28 @@ if [[ -v TRANSCRIBE_DIR ]]; then
 fi
 [[ -z ${CMAKE_ARGS:-} ]] || die 'unset CMAKE_ARGS: it can override portable CPU and Kestrel settings (use TRANSCRIBE_CMAKE_ARGS)'
 
-# Optional local unpacked prefix for build tools (cmake, glslc, SPIRV-Headers).
+# Optional local unpacked prefix for build tools and extracted Vulkan loader
+# (cmake, glslc, SPIRV-Headers, Vulkan headers, libvulkan.so).
+vulkan_libdirs=()
 if [[ -n ${VULKAN_PREFIX:-} ]]; then
+  [[ -d $VULKAN_PREFIX ]] || die "VULKAN_PREFIX directory does not exist: $VULKAN_PREFIX"
+  VULKAN_PREFIX=$(cd -- "$VULKAN_PREFIX" && pwd -P)
   prefix=$VULKAN_PREFIX
-  [[ -d $prefix ]] || die "VULKAN_PREFIX directory does not exist: $prefix"
   if [[ ! -d $prefix/bin && -d $prefix/usr/bin ]]; then
+    prefix=$prefix/usr
+  elif [[ ! -d $prefix/lib && ! -d $prefix/lib/x86_64-linux-gnu && -d $prefix/usr/lib ]]; then
     prefix=$prefix/usr
   fi
   [[ -d $prefix/bin ]] && export PATH="$prefix/bin:$PATH"
   for libdir in "$prefix/lib/x86_64-linux-gnu" "$prefix/lib"; do
-    [[ -d $libdir ]] && export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    [[ -d $libdir ]] || continue
+    vulkan_libdirs+=("$libdir")
   done
+  if (( ${#vulkan_libdirs[@]} > 0 )); then
+    vulkan_lib_path=$(IFS=:; printf '%s' "${vulkan_libdirs[*]}")
+    export LD_LIBRARY_PATH="$vulkan_lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LIBRARY_PATH="$vulkan_lib_path${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  fi
   export CMAKE_PREFIX_PATH="$prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 fi
 
@@ -179,12 +195,23 @@ for map in "${remaps[@]}"; do
   rust_flags+=("--remap-path-prefix=$map")
   cc_flags+=("-ffile-prefix-map=$map")
 done
+# Pass explicit native search paths to rustc so rust-lld resolves -lvulkan from
+# an extracted VULKAN_PREFIX without relying on system libvulkan-dev.
+if (( ${#vulkan_libdirs[@]} > 0 )); then
+  for libdir in "${vulkan_libdirs[@]}"; do
+    rust_flags+=("-L" "native=$libdir")
+  done
+fi
 if [[ -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
   # Cargo ignores RUSTFLAGS while this is set, so extend it (0x1f separates flags).
   CARGO_ENCODED_RUSTFLAGS+=$(printf '\x1f%s' "${rust_flags[@]}")
   export CARGO_ENCODED_RUSTFLAGS
+elif [[ -z ${RUSTFLAGS:-} ]]; then
+  # Prefer CARGO_ENCODED_RUSTFLAGS when RUSTFLAGS is unset so paths with spaces survive.
+  CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${rust_flags[*]}")
+  export CARGO_ENCODED_RUSTFLAGS
 else
-  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${rust_flags[*]}"
+  export RUSTFLAGS="$RUSTFLAGS ${rust_flags[*]}"
 fi
 export CFLAGS="${CFLAGS:+$CFLAGS }${cc_flags[*]}" CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }${cc_flags[*]}"
 

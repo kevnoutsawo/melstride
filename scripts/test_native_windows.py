@@ -491,20 +491,42 @@ class NativeSmokeWindowsTest(unittest.TestCase):
     def test_clean_cpu_env_and_managed_path(self):
         sdk = self.dir / "vksdk"
         sdk.mkdir()
+        sdk_root_only = self.dir / "vksdk-root"
+        sdk_root_only.mkdir()
         env = native_smoke.clean_cpu_env(
             self.dir,
             base_env={
-                "PATH": os.pathsep.join([str(sdk / "Bin"), "/usr/bin"]),
+                "PATH": os.pathsep.join([
+                    str(sdk / "Bin"),
+                    f'"{sdk_root_only / "Bin"}"',
+                    "/usr/bin",
+                ]),
                 "VULKAN_SDK": str(sdk),
+                "VULKAN_SDK_ROOT": str(sdk_root_only),
                 "VK_DRIVER_FILES": "/tmp/icd.json",
+                "VK_LAYER_PATH": "/tmp/layers",
+                "TRANSCRIBE_VULKAN": "1",
+                "GGML_VK_VISIBLE_DEVICES": "0",
                 "MELSTRIDE_VULKAN_DEVICE": "0",
                 "MELSTRIDE_API_KEY": "secret",
                 "APPDATA": r"C:\Users\ci\AppData\Roaming",
             },
         )
-        for k in ("VULKAN_SDK", "VK_DRIVER_FILES", "MELSTRIDE_VULKAN_DEVICE", "MELSTRIDE_API_KEY"):
+        for k in (
+            "VULKAN_SDK",
+            "VULKAN_SDK_ROOT",
+            "VK_DRIVER_FILES",
+            "VK_LAYER_PATH",
+            "TRANSCRIBE_VULKAN",
+            "GGML_VK_VISIBLE_DEVICES",
+            "MELSTRIDE_VULKAN_DEVICE",
+            "MELSTRIDE_API_KEY",
+        ):
             self.assertNotIn(k, env)
         self.assertNotIn(str(sdk), env["PATH"])
+        self.assertNotIn(str(sdk_root_only), env["PATH"])
+        self.assertIn("/usr/bin", env["PATH"])
+        self.assertEqual(env["APPDATA"], r"C:\Users\ci\AppData\Roaming")
 
         win_path = native_smoke.managed_vulkan_runner_path("0.1.0-alpha.3", env, platform_name="win32")
         self.assertIsNotNone(win_path)
@@ -512,6 +534,16 @@ class NativeSmokeWindowsTest(unittest.TestCase):
             win_path.as_posix().endswith(
                 "melstride/runners/0.1.0-alpha.3/windows-x86_64/melstride-runner-transcribe-vulkan.exe"
             )
+        )
+        linux_path = native_smoke.managed_vulkan_runner_path("0.1.0-alpha.3", env, platform_name="linux")
+        self.assertIsNotNone(linux_path)
+        self.assertTrue(
+            linux_path.as_posix().endswith(
+                "melstride/runners/0.1.0-alpha.3/linux-x86_64/melstride-runner-transcribe-vulkan"
+            )
+        )
+        self.assertIsNone(
+            native_smoke.managed_vulkan_runner_path("0.1.0-alpha.3", env, platform_name="darwin")
         )
 
     def test_end_to_end_windows_smoke_flow_with_mocked_cli(self):
@@ -567,20 +599,29 @@ class NativeSmokeWindowsTest(unittest.TestCase):
                 return False
 
         # Simulate melstride.exe subprocess responses for every step of native_smoke.py.
+        fake_appdata = self.dir / "appdata"
+        fake_appdata.mkdir()
+        dirty_sdk = self.dir / "dirty-vksdk"
+        dirty_sdk.mkdir()
+        dirty_path = os.pathsep.join([str(dirty_sdk / "Bin"), os.environ.get("PATH", "")])
+
         calls_seen: list[tuple[list[str], dict[str, str]]] = []
         installed_managed: list[Path] = []
 
         def fake_subprocess_run(args, cwd=None, env=None, **kwargs):
             cmd = list(args[1:])
-            calls_seen.append((cmd, dict(env or {})))
-            managed = Path(env["XDG_DATA_HOME"]) / "melstride" / "runners" / ver / "linux-x86_64" / "melstride-runner-transcribe-vulkan"
+            env_map = dict(env or {})
+            calls_seen.append((cmd, env_map))
+            managed = native_smoke.managed_vulkan_runner_path(ver, env_map, platform_name="win32")
+            self.assertIsNotNone(managed)
+            self.assertTrue(managed.is_relative_to(fake_appdata))
 
             if cmd == ["--version"]:
                 return mock.Mock(returncode=0, stdout=f"melstride {ver}\n", stderr="")
             if cmd[:2] == ["pull", "whisper:tiny"]:
                 return mock.Mock(returncode=0, stdout="", stderr="success\n")
             if cmd[:2] == ["run", "whisper:tiny"]:
-                vk_dev = (env or {}).get("MELSTRIDE_VULKAN_DEVICE")
+                vk_dev = env_map.get("MELSTRIDE_VULKAN_DEVICE")
                 if vk_dev == "0":
                     return mock.Mock(
                         returncode=1,
@@ -597,7 +638,7 @@ class NativeSmokeWindowsTest(unittest.TestCase):
             if cmd == ["backend", "install", "transcribe-vulkan"]:
                 if managed.is_file():
                     return mock.Mock(returncode=0, stdout="", stderr=f"verified {managed}\n")
-                cat_env = (env or {}).get("MELSTRIDE_BACKEND_CATALOG")
+                cat_env = env_map.get("MELSTRIDE_BACKEND_CATALOG")
                 self.assertIsNotNone(cat_env)
                 cat_data = json.loads(Path(cat_env).read_text(encoding="utf-8"))
                 src = Path(cat_data[0]["runners"]["transcribe-vulkan"]["source"])
@@ -616,7 +657,17 @@ class NativeSmokeWindowsTest(unittest.TestCase):
         with mock.patch.object(native_smoke, "WAV_SHA256", fake_wav_sha), mock.patch.object(
             native_smoke.urllib.request, "urlopen", return_value=FakeUrlResp(fake_wav)
         ), mock.patch.object(native_smoke.subprocess, "run", side_effect=fake_subprocess_run), mock.patch.dict(
-            os.environ, {"RELEASE_TAG": f"v{ver}"}, clear=False
+            os.environ,
+            {
+                "APPDATA": str(fake_appdata),
+                "RELEASE_TAG": f"v{ver}",
+                "VULKAN_SDK_ROOT": str(dirty_sdk),
+                "VK_LAYER_PATH": str(dirty_sdk / "Bin"),
+                "MELSTRIDE_VULKAN_DEVICE": "0",
+                "TRANSCRIBE_VULKAN": "1",
+                "PATH": dirty_path,
+            },
+            clear=False,
         ):
             native_smoke.main([
                 str(zip_path),
@@ -627,6 +678,20 @@ class NativeSmokeWindowsTest(unittest.TestCase):
             ])
 
         self.assertEqual(len(installed_managed), 1)
+        self.assertTrue(
+            installed_managed[0]
+            .as_posix()
+            .endswith(
+                f"melstride/runners/{ver}/windows-x86_64/melstride-runner-transcribe-vulkan.exe"
+            )
+        )
+        # Smoke test must clean up the managed runner it installed so host %APPDATA% stays clean.
+        self.assertFalse(installed_managed[0].exists())
+        for _, call_env in calls_seen:
+            for leaked in ("VULKAN_SDK", "VULKAN_SDK_ROOT", "VK_LAYER_PATH", "TRANSCRIBE_VULKAN"):
+                self.assertNotIn(leaked, call_env)
+            path_val = next((v for k, v in call_env.items() if k.upper() == "PATH"), "")
+            self.assertNotIn(str(dirty_sdk).lower(), path_val.lower())
         cmds = [c for c, _ in calls_seen]
         self.assertIn(["backend", "install", "transcribe-vulkan"], cmds)
         self.assertIn(["backend", "list"], cmds)
@@ -702,9 +767,12 @@ class NativeSmokeWindowsTest(unittest.TestCase):
         native_package.archive(pkg_dir, zip_path)
         native_package.write_sha256_sidecar(zip_path)
 
+        fake_appdata = self.dir / "appdata-embedded"
+        fake_appdata.mkdir()
         fake_wav = b"RIFFfake"
         fake_wav_sha = hashlib.sha256(fake_wav).hexdigest()
         install_envs: list[dict[str, str]] = []
+        installed_paths: list[Path] = []
 
         class FakeUrlResp(io.BytesIO):
             def __enter__(self):
@@ -714,19 +782,23 @@ class NativeSmokeWindowsTest(unittest.TestCase):
 
         def fake_run(args, cwd=None, env=None, **kwargs):
             cmd = list(args[1:])
-            managed = Path(env["XDG_DATA_HOME"]) / "melstride" / "runners" / ver / "linux-x86_64" / "melstride-runner-transcribe-vulkan"
+            env_map = dict(env or {})
+            managed = native_smoke.managed_vulkan_runner_path(ver, env_map, platform_name="win32")
+            self.assertIsNotNone(managed)
+            self.assertTrue(managed.is_relative_to(fake_appdata))
             if cmd == ["--version"]:
                 return mock.Mock(returncode=0, stdout=f"melstride {ver}\n", stderr="")
             if cmd[:2] == ["pull", "whisper:tiny"]:
                 return mock.Mock(returncode=0, stdout="", stderr="")
             if cmd[:2] == ["run", "whisper:tiny"]:
-                if env.get("MELSTRIDE_VULKAN_DEVICE"):
+                if env_map.get("MELSTRIDE_VULKAN_DEVICE"):
                     return mock.Mock(returncode=1, stdout="", stderr="error: vulkan-1.dll missing (0xc0000135)\n")
                 return mock.Mock(returncode=0, stdout="ask not what your country can do\n", stderr="")
             if cmd == ["backend", "install", "transcribe-vulkan"]:
-                install_envs.append(dict(env))
+                install_envs.append(env_map)
                 managed.parent.mkdir(parents=True, exist_ok=True)
                 managed.write_bytes(vk_bytes)
+                installed_paths.append(managed)
                 return mock.Mock(returncode=0, stdout="", stderr=f"verified {managed}\n")
             if cmd == ["backend", "list"]:
                 return mock.Mock(
@@ -738,7 +810,15 @@ class NativeSmokeWindowsTest(unittest.TestCase):
 
         with mock.patch.object(native_smoke, "WAV_SHA256", fake_wav_sha), mock.patch.object(
             native_smoke.urllib.request, "urlopen", return_value=FakeUrlResp(fake_wav)
-        ), mock.patch.object(native_smoke.subprocess, "run", side_effect=fake_run):
+        ), mock.patch.object(native_smoke.subprocess, "run", side_effect=fake_run), mock.patch.dict(
+            os.environ,
+            {
+                "APPDATA": str(fake_appdata),
+                "RELEASE_TAG": f"v{ver}",
+                "NO_PROXY": "*",
+            },
+            clear=False,
+        ):
             native_smoke.main([
                 str(zip_path),
                 "--vulkan-runner",
@@ -751,6 +831,105 @@ class NativeSmokeWindowsTest(unittest.TestCase):
         for env in install_envs:
             self.assertNotIn("MELSTRIDE_BACKEND_CATALOG", env)
         self.assertIn("HTTPS_PROXY", install_envs[1])
+        self.assertFalse(any(k.upper() == "NO_PROXY" for k in install_envs[1]))
+        self.assertTrue(installed_paths)
+        self.assertFalse(installed_paths[0].exists())
+
+    def test_smoke_preexisting_managed_runner_and_cleanup_on_failure(self):
+        ver = "0.1.0-alpha.3"
+        vk_runner = self.dir / "melstride-runner-transcribe-vulkan.exe"
+        vk_bytes = build_pe64(
+            ["KERNEL32.dll", "VCRUNTIME140.dll", "vulkan-1.dll"],
+            extra_payload=native_package.LONGFORM_OMITTED,
+        )
+        vk_runner.write_bytes(vk_bytes)
+        native_package.write_sha256_sidecar(vk_runner)
+
+        pkg_dir = self.dir / "prestage" / f"melstride-v{ver}-windows-x86_64"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "melstride.exe").write_bytes(build_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"]))
+        (pkg_dir / "melstride-runner-transcribe.exe").write_bytes(
+            build_pe64(["KERNEL32.dll", "VCRUNTIME140.dll"], extra_payload=native_package.LONGFORM_OMITTED)
+        )
+        for extra in native_smoke.EXTRAS:
+            (pkg_dir / extra).write_text("notice\n", encoding="utf-8")
+        zip_path = self.dir / f"melstride-v{ver}-windows-x86_64.zip"
+        native_package.archive(pkg_dir, zip_path)
+        native_package.write_sha256_sidecar(zip_path)
+
+        fake_wav = b"RIFFfake"
+        fake_wav_sha = hashlib.sha256(fake_wav).hexdigest()
+
+        class FakeUrlResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        # 1. Pre-existing runner must fail closed before CPU checks and MUST NOT be deleted.
+        dirty_appdata = self.dir / "appdata-dirty"
+        preexisting = (
+            dirty_appdata
+            / "melstride"
+            / "runners"
+            / ver
+            / "windows-x86_64"
+            / winvk.WINDOWS_VULKAN_RUNNER_BIN
+        )
+        preexisting.parent.mkdir(parents=True)
+        preexisting.write_bytes(b"preexisting-user-binary")
+
+        def fake_ver_only(args, cwd=None, env=None, **kwargs):
+            if list(args[1:]) == ["--version"]:
+                return mock.Mock(returncode=0, stdout=f"melstride {ver}\n", stderr="")
+            raise AssertionError(f"should fail before running {args[1:]}")
+
+        with mock.patch.object(native_smoke, "WAV_SHA256", fake_wav_sha), mock.patch.object(
+            native_smoke.urllib.request, "urlopen", return_value=FakeUrlResp(fake_wav)
+        ), mock.patch.object(native_smoke.subprocess, "run", side_effect=fake_ver_only), mock.patch.dict(
+            os.environ, {"APPDATA": str(dirty_appdata), "RELEASE_TAG": f"v{ver}"}, clear=False
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                native_smoke.main([str(zip_path), "--vulkan-runner", str(vk_runner)])
+            self.assertIn("already exists before CPU checks", str(ctx.exception))
+        self.assertTrue(preexisting.is_file())
+        self.assertEqual(preexisting.read_bytes(), b"preexisting-user-binary")
+
+        # 2. If a post-install check fails, the newly installed managed runner is still cleaned up.
+        clean_appdata = self.dir / "appdata-fail-after-install"
+        clean_appdata.mkdir()
+        created: list[Path] = []
+
+        def fake_fail_on_list(args, cwd=None, env=None, **kwargs):
+            cmd = list(args[1:])
+            env_map = dict(env or {})
+            managed = native_smoke.managed_vulkan_runner_path(ver, env_map, platform_name="win32")
+            self.assertIsNotNone(managed)
+            if cmd == ["--version"]:
+                return mock.Mock(returncode=0, stdout=f"melstride {ver}\n", stderr="")
+            if cmd[:2] == ["pull", "whisper:tiny"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd[:2] == ["run", "whisper:tiny"]:
+                return mock.Mock(returncode=0, stdout="country\n", stderr="")
+            if cmd == ["backend", "install", "transcribe-vulkan"]:
+                managed.parent.mkdir(parents=True, exist_ok=True)
+                managed.write_bytes(vk_bytes)
+                created.append(managed)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd == ["backend", "list"]:
+                return mock.Mock(returncode=0, stdout="transcribe-vulkan  missing\n", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch.object(native_smoke, "WAV_SHA256", fake_wav_sha), mock.patch.object(
+            native_smoke.urllib.request, "urlopen", return_value=FakeUrlResp(fake_wav)
+        ), mock.patch.object(native_smoke.subprocess, "run", side_effect=fake_fail_on_list), mock.patch.dict(
+            os.environ, {"APPDATA": str(clean_appdata), "RELEASE_TAG": f"v{ver}"}, clear=False
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                native_smoke.main([str(zip_path), "--vulkan-runner", str(vk_runner)])
+            self.assertIn("backend list did not report installed", str(ctx.exception))
+        self.assertTrue(created)
+        self.assertFalse(created[0].exists())
 
     def test_helper_cli_subcommands(self):
         import subprocess

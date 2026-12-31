@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -48,11 +49,24 @@ EXTRAS = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 LONGFORM_OMITTED = b"parakeet: long-form segmentation is omitted from this build"
 LONGFORM_ORIGINAL = b"parakeet long-form: %d scan blocks"
 TIMEOUT = 600
+VULKAN_SDK_ROOT_ENV = (
+    "VULKAN_SDK",
+    "VK_SDK_PATH",
+    "VULKAN_SDK_ROOT",
+)
 VULKAN_STRIP_ENV = (
     "VULKAN_SDK",
+    "VULKAN_SDK_ROOT",
     "VK_SDK_PATH",
     "VK_ICD_FILENAMES",
     "VK_DRIVER_FILES",
+)
+STRIP_ENV_PREFIXES = (
+    "MELSTRIDE_",
+    "VULKAN_",
+    "VK_",
+    "TRANSCRIBE_",
+    "GGML_",
 )
 VULKAN_FAILURE_TOKENS = (
     "vulkan",
@@ -100,10 +114,21 @@ def check_kestrel_excluded(path: Path) -> None:
 
 def extract(archive: Path, out: Path) -> None:
     if archive.name.endswith(".zip"):
+        out_resolved = out.resolve()
         with zipfile.ZipFile(archive) as z:
-            for name in z.namelist():
-                if Path(name).is_absolute() or ".." in Path(name).parts:
+            for info in z.infolist():
+                name = info.filename
+                if (
+                    Path(name).is_absolute()
+                    or ".." in Path(name).parts
+                    or name.startswith(("/", "\\"))
+                ):
                     die(f"unsafe path in archive: {name}")
+                target = (out_resolved / name).resolve()
+                if target != out_resolved and not target.is_relative_to(out_resolved):
+                    die(f"unsafe path in archive: {name}")
+                if stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF):
+                    die(f"symlink not allowed in archive: {name}")
             z.extractall(out)
     else:
         with tarfile.open(archive) as t:
@@ -164,24 +189,29 @@ def clean_cpu_env(tmp: Path, base_env: dict[str, str] | None = None) -> dict[str
     """Build a clean environment without MELSTRIDE_* or Vulkan SDK paths."""
     src = os.environ if base_env is None else base_env
     strip_roots = []
-    for key in ("VULKAN_SDK", "VK_SDK_PATH"):
+    for key in VULKAN_SDK_ROOT_ENV:
         for k, v in src.items():
             if k.upper() == key and v:
-                strip_roots.append(os.path.normcase(os.path.abspath(v)).lower())
+                cleaned = v.strip().strip('"')
+                if cleaned:
+                    norm_root = os.path.normcase(os.path.abspath(cleaned)).lower().rstrip(os.sep)
+                    if len(norm_root) > 2:  # avoid bare "/" or "c:"
+                        strip_roots.append(norm_root)
 
     env = {
         k: v
         for k, v in src.items()
-        if not k.upper().startswith("MELSTRIDE_") and k.upper() not in VULKAN_STRIP_ENV
+        if not k.upper().startswith(STRIP_ENV_PREFIXES) and k.upper() not in VULKAN_STRIP_ENV
     }
     if strip_roots:
         for k in list(env):
             if k.upper() == "PATH":
                 kept = []
                 for entry in env[k].split(os.pathsep):
-                    if not entry:
+                    cleaned = entry.strip().strip('"')
+                    if not cleaned:
                         continue
-                    norm = os.path.normcase(os.path.abspath(entry)).lower()
+                    norm = os.path.normcase(os.path.abspath(cleaned)).lower().rstrip(os.sep)
                     if any(norm == r or norm.startswith(r + os.sep) for r in strip_roots):
                         continue
                     kept.append(entry)
@@ -189,7 +219,8 @@ def clean_cpu_env(tmp: Path, base_env: dict[str, str] | None = None) -> dict[str
 
     for name in ("home", "config", "data", "cache", "state"):
         (tmp / name).mkdir(exist_ok=True)
-    # Windows ignores HOME/XDG (known-folder APIs), but CI runners are ephemeral.
+    # Windows dirs::data_dir() uses SHGetKnownFolderPath(FOLDERID_RoamingAppData),
+    # ignoring APPDATA/HOME/XDG; keep APPDATA intact so managed path resolution matches.
     env.update(
         HOME=str(tmp / "home"),
         XDG_CONFIG_HOME=str(tmp / "config"),
@@ -215,16 +246,17 @@ def managed_vulkan_runner_path(engine_version: str, env: dict[str, str], *, plat
             / "windows-x86_64"
             / winvk.WINDOWS_VULKAN_RUNNER_BIN
         )
-    xdg = env.get("XDG_DATA_HOME")
-    if xdg:
-        return (
-            Path(xdg)
-            / "melstride"
-            / "runners"
-            / engine_version
-            / "linux-x86_64"
-            / "melstride-runner-transcribe-vulkan"
-        )
+    if plat.startswith("linux"):
+        xdg = env.get("XDG_DATA_HOME")
+        if xdg:
+            return (
+                Path(xdg)
+                / "melstride"
+                / "runners"
+                / engine_version
+                / "linux-x86_64"
+                / "melstride-runner-transcribe-vulkan"
+            )
     return None
 
 
@@ -311,8 +343,13 @@ def main(argv: list[str] | None = None) -> None:
             die(f"unexpected --version output: {reported!r}")
         engine_version = parts[1]
 
-        managed_vk = managed_vulkan_runner_path(engine_version, env)
-        if args.vulkan_runner is not None and managed_vk is not None and managed_vk.exists():
+        managed_platform = "win32" if is_windows_pkg else sys.platform
+        managed_vk = managed_vulkan_runner_path(
+            engine_version, env, platform_name=managed_platform
+        )
+        if args.vulkan_runner is not None and managed_vk is None:
+            die(f"cannot resolve managed Vulkan runner path for platform {managed_platform!r}")
+        if managed_vk is not None and managed_vk.exists():
             die(f"expected clean environment, but {managed_vk} already exists before CPU checks")
 
         # CPU isolation check: pull and two runs with no Vulkan env and no GPU runner installed.
@@ -374,66 +411,79 @@ def main(argv: list[str] | None = None) -> None:
             local_cat_path.write_text(json.dumps(local_cat, indent=2) + "\n", encoding="utf-8")
             install_env["MELSTRIDE_BACKEND_CATALOG"] = str(local_cat_path)
 
-        call(
-            "backend install transcribe-vulkan",
-            [str(cli), "backend", "install", winvk.WINDOWS_VULKAN_RUNNER_KEY],
-            install_env,
-            tmp,
-        )
-        if managed_vk is None or not managed_vk.is_file():
-            die(f"transcribe-vulkan was not installed at expected managed path: {managed_vk}")
-        got_size = managed_vk.stat().st_size
-        got_sha = sha256(managed_vk.read_bytes())
-        if got_size != vk_size or got_sha != vk_sha:
-            die(
-                f"installed transcribe-vulkan mismatch: ({got_size}, {got_sha}) != ({vk_size}, {vk_sha})"
+        try:
+            call(
+                "backend install transcribe-vulkan",
+                [str(cli), "backend", "install", winvk.WINDOWS_VULKAN_RUNNER_KEY],
+                install_env,
+                tmp,
             )
-        print("ok: fresh install of transcribe-vulkan verified", flush=True)
+            if managed_vk is None or not managed_vk.is_file():
+                die(f"transcribe-vulkan was not installed at expected managed path: {managed_vk}")
+            got_size = managed_vk.stat().st_size
+            got_sha = sha256(managed_vk.read_bytes())
+            if got_size != vk_size or got_sha != vk_sha:
+                die(
+                    f"installed transcribe-vulkan mismatch: ({got_size}, {got_sha}) != ({vk_size}, {vk_sha})"
+                )
+            print("ok: fresh install of transcribe-vulkan verified", flush=True)
 
-        # Offline reuse check: remove local source (if used) and point proxies at a dead port.
-        if temp_source is not None:
-            temp_source.unlink()
-        offline_env = dict(install_env)
-        offline_env.update(
-            HTTPS_PROXY="http://127.0.0.1:9",
-            HTTP_PROXY="http://127.0.0.1:9",
-            ALL_PROXY="http://127.0.0.1:9",
-        )
-        call(
-            "offline backend install transcribe-vulkan reuse",
-            [str(cli), "backend", "install", winvk.WINDOWS_VULKAN_RUNNER_KEY],
-            offline_env,
-            tmp,
-        )
-        listed = call("backend list", [str(cli), "backend", "list"], env, tmp)
-        if winvk.WINDOWS_VULKAN_RUNNER_KEY not in listed or f"{vk_size} bytes" not in listed:
-            die(f"backend list did not report installed {winvk.WINDOWS_VULKAN_RUNNER_KEY} ({vk_size} bytes)")
-        print("ok: offline reuse and backend list verified", flush=True)
+            # Offline reuse check: remove local source (if used) and point proxies at a dead port.
+            if temp_source is not None:
+                temp_source.unlink()
+            offline_env = {
+                k: v
+                for k, v in install_env.items()
+                if k.upper() not in ("NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+            }
+            offline_env.update(
+                HTTPS_PROXY="http://127.0.0.1:9",
+                HTTP_PROXY="http://127.0.0.1:9",
+                ALL_PROXY="http://127.0.0.1:9",
+            )
+            call(
+                "offline backend install transcribe-vulkan reuse",
+                [str(cli), "backend", "install", winvk.WINDOWS_VULKAN_RUNNER_KEY],
+                offline_env,
+                tmp,
+            )
+            listed = call("backend list", [str(cli), "backend", "list"], env, tmp)
+            expected_list_prefix = f"{winvk.WINDOWS_VULKAN_RUNNER_KEY}  {vk_size} bytes"
+            if not any(line.strip().startswith(expected_list_prefix) for line in listed.splitlines()):
+                die(
+                    f"backend list did not report installed {winvk.WINDOWS_VULKAN_RUNNER_KEY} ({vk_size} bytes)"
+                )
+            print("ok: offline reuse and backend list verified", flush=True)
 
-        # No-hardware / missing-driver fail-closed checks.
-        vk_run_env = dict(env)
-        vk_run_env["MELSTRIDE_VULKAN_DEVICE"] = "0"
-        call_expect_failure(
-            "no-hardware Vulkan run (MELSTRIDE_VULKAN_DEVICE=0)",
-            [str(cli), "run", MODEL, str(wav)],
-            vk_run_env,
-            tmp,
-        )
-        bad_idx_env = dict(env)
-        bad_idx_env["MELSTRIDE_VULKAN_DEVICE"] = "invalid"
-        call_expect_failure(
-            "invalid Vulkan device index (MELSTRIDE_VULKAN_DEVICE=invalid)",
-            [str(cli), "run", MODEL, str(wav)],
-            bad_idx_env,
-            tmp,
-        )
-        print("ok: no-hardware and invalid-device Vulkan runs fail closed", flush=True)
+            # No-hardware / missing-driver fail-closed checks.
+            vk_run_env = dict(env)
+            vk_run_env["MELSTRIDE_VULKAN_DEVICE"] = "0"
+            call_expect_failure(
+                "no-hardware Vulkan run (MELSTRIDE_VULKAN_DEVICE=0)",
+                [str(cli), "run", MODEL, str(wav)],
+                vk_run_env,
+                tmp,
+            )
+            bad_idx_env = dict(env)
+            bad_idx_env["MELSTRIDE_VULKAN_DEVICE"] = "invalid"
+            call_expect_failure(
+                "invalid Vulkan device index (MELSTRIDE_VULKAN_DEVICE=invalid)",
+                [str(cli), "run", MODEL, str(wav)],
+                bad_idx_env,
+                tmp,
+            )
+            print("ok: no-hardware and invalid-device Vulkan runs fail closed", flush=True)
 
-        # Post-install CPU default check: unset MELSTRIDE_VULKAN_DEVICE must still run CPU.
-        after_gpu = call("post-install CPU run", [str(cli), "run", MODEL, str(wav)], env, tmp)
-        if after_gpu != first:
-            die("CPU run after transcribe-vulkan install differs from initial CPU run")
-        print("ok: CPU default preserved after transcribe-vulkan install", flush=True)
+            # Post-install CPU default check: unset MELSTRIDE_VULKAN_DEVICE must still run CPU.
+            after_gpu = call("post-install CPU run", [str(cli), "run", MODEL, str(wav)], env, tmp)
+            if after_gpu != first:
+                die("CPU run after transcribe-vulkan install differs from initial CPU run")
+            print("ok: CPU default preserved after transcribe-vulkan install", flush=True)
+        finally:
+            # We already verified managed_vk did not exist before install, so removing it
+            # leaves host %APPDATA% clean on Windows even if a later check fails.
+            if managed_vk is not None:
+                managed_vk.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

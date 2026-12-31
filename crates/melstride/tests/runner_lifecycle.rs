@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+#[cfg(target_os = "linux")]
+use melstride::runner::TRANSCRIBE_VULKAN_RUNNER_BIN;
 use melstride::runner::{
     LLAMA_RUNNER_BIN, RunnerChat, RunnerSpawnOptions, RunnerTranscriber, TRANSCRIBE_RUNNER_BIN,
-    TRANSCRIBE_VULKAN_RUNNER_BIN,
 };
 use melstride::scheduler::{KeepAlive, LoadedProvider, Loader, MemProbe, Scheduler};
 use melstride::security::Security;
@@ -2118,7 +2119,8 @@ async fn chat_runner_cancels_for_dictation_and_handles_crash_mid_stream_timeout_
     );
 }
 
-#[cfg(unix)]
+// Linux-only: relies on XDG_* isolation and opt-in Vulkan support (macOS is CPU-only).
+#[cfg(target_os = "linux")]
 #[test]
 fn host_forwards_vulkan_device_env_strips_secrets_and_preserves_cpu_default() {
     use std::os::unix::fs::PermissionsExt;
@@ -2268,7 +2270,8 @@ fn host_forwards_vulkan_device_env_strips_secrets_and_preserves_cpu_default() {
     assert_eq!(vk_probe, "BIN=vulkan\nVK=0\nSECRET=\n");
 }
 
-#[cfg(unix)]
+// Linux-only: uses a POSIX shell wrapper simulating missing libvulkan.so.1; macOS is CPU-only.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vulkan_selection_refuses_cpu_fallback_and_reports_missing_driver() {
     use std::os::unix::fs::PermissionsExt;
