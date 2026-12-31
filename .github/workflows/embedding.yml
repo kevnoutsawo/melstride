@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, macos-26, windows-latest]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -40,9 +40,25 @@ jobs:
         with:
           components: rustfmt
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Assert macOS arm64 architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          test "$(uname -m)" = "arm64"
+          python -B - <<'PY'
+          import platform
+          import sys
+
+          assert sys.platform == "darwin", f"expected darwin, got {sys.platform}"
+          got = platform.machine()
+          assert got == "arm64", f"expected arm64, got {got}"
+          PY
+          rustc -vV
+          rustc -vV | grep -Fx "host: aarch64-apple-darwin"
 
       - name: Build CLI and transcribe runner (debug CPU)
         run: cargo build --locked -p melstride -p melstride-runner-transcribe
